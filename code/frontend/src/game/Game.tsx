@@ -10,8 +10,9 @@
 // Every child component only draws what it is given and reports clicks back
 // up through callback props, so all of the game logic lives in this file.
 //
-// Simulation: engine.ts models the physics (swing equation + PID control);
-// useGridSim runs it 10 times a second. Money, assets, the market and the
+// Simulation: engine.ts models the physics (swing equation + battery, 100x a second)
+// and the PID control law (10x a second), driven by Idaho Falls Power data;
+// useGridSim runs it and redraws 10 times a second. Money, assets, the market and the
 // game-over screen are handled here.
 //
 // Joining: the URL is /game/<gameId>. The page connects, asks the server to
@@ -286,7 +287,7 @@ export default function Game() {
 
   // Switching automatic control. Turning it off leaves the dial where the controller had it
   const handleToggleAuto = () => {
-    if (autoOn) setManualDial(Math.round(sim.dial));
+    if (autoOn) setManualDial(Math.round(sim.command));
     setAutoOn((on) => !on);
   };
 
@@ -386,8 +387,8 @@ export default function Game() {
           battery={sim.battery}
           batteryCapacity={resources.storageUnits}
           batteryFlowKw={sim.batteryKw}
-          spilledKw={sim.spilledKw}
-          dial={autoOn ? sim.dial : manualDial}
+          spilledKw={sim.burnKw}
+          dial={autoOn ? sim.command : manualDial}
           autoOn={autoOn}
           gains={gains}
           onDialChange={setManualDial}

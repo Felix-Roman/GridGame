@@ -3,7 +3,11 @@
 // Account routes (register / login / logout / me) and helpers that read the login cookie.
 // Accounts are optional: guests can still play with any name.
 //
-// Register/Login: the browser sends a username + password. 
+// Register is two steps, so every account has a real email address:
+//   1. POST /register         username + email + password -> we email a 6-digit code (nothing saved in MongoDB yet)
+//   2. POST /register/verify  the code -> only now is the account created in MongoDB, and you're logged in
+//   POST /register/resend     sends a fresh code (at most once a minute)
+// Login: the browser sends a username + password.
 // We check them, then hand the browser a token stored in a cookie.
 // Every later request: the browser sends that cookie back automatically.
 // We check the token's signature to know who is asking, with no database lookup needed.
@@ -30,6 +34,17 @@ import rateLimit from 'express-rate-limit';
 import { User } from './models/User';
 // All settings read from backend/.env mainly the JWT secret, cookie settings, etc.)
 import { config } from './config';
+// Emails the 6-digit code through Gmail (mailer.ts)
+import { sendVerificationCode } from './mailer';
+// Sign-ups waiting for their code, kept in memory until the code is right (pendingSignups.ts)
+import {
+  CODE_TTL_MS,
+  RESEND_COOLDOWN_MS,
+  checkCode,
+  dropSignup,
+  newCodeFor,
+  startSignup,
+} from './pendingSignups';
 
 // The name of the cookie that holds the login token and "export" lets server.ts / gameSocket.ts use it too.
 export const COOKIE_NAME = 'GridGame2026';
@@ -129,8 +144,8 @@ export function requireAuth(req: AuthedRequest, res: Response, next: NextFunctio
 // Create the router. server.ts mounts it at /api/auth, so '/register' below becomes /api/auth/register
 export const authRouter = Router();
 
-// Only login/register are rate limited. (The old code limited the whole router,
-// so /me, called on every page load, could lock people out after 50 refreshes.)
+// Only login and the sign-up code check use this limiter; the routes that send emails use emailLimiter below.
+// (The old code limited the whole router, so /me, called on every page load, could lock people out after 50 refreshes.)
 const credentialLimiter = rateLimit({
   // The counting window is 15 minutes in milliseconds
   windowMs: 15 * 60 * 1000,
@@ -142,9 +157,24 @@ const credentialLimiter = rateLimit({
   message: { error: 'Too many attempts. Try again in a few minutes.' },
 });
 
-// POST /api/auth/register. first credentialLimiter then the handler.
+// Limits the routes that SEND an email. Unlike credentialLimiter this counts every request,
+// successful ones too, so nobody can use our Gmail account to flood someone's inbox
+// (or burn through Gmail's ~500 emails a day)
+const emailLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  // 10 code emails per IP address every 15 minutes
+  limit: 10,
+  message: { error: 'Too many codes requested. Try again in a few minutes.' },
+});
+
+// How long a code lasts and how long before another can be sent, in seconds for the browser
+const CODE_TTL_S = CODE_TTL_MS / 1000;
+const RESEND_S = RESEND_COOLDOWN_MS / 1000;
+
+// POST /api/auth/register: step 1 of sign-up. first emailLimiter then the handler.
+// Checks the details and emails a code. The account is NOT created here, see /register/verify
 // "async" lets us use "await" to wait for slow things (hashing, the database) without freezing the server or the developers PC
-authRouter.post('/register', credentialLimiter, async (req, res) => {
+authRouter.post('/register', emailLimiter, async (req, res) => {
   // req.body is the JSON the browser sent (parsed by express.json() in server.ts)
   // "?? {}" means: if there's no body at all, use an empty object so the next line can't crash
   const { username, email, password } = req.body ?? {};
@@ -165,9 +195,11 @@ authRouter.post('/register', credentialLimiter, async (req, res) => {
     return res.status(400).json({ error: 'Username must be 3–20 letters, numbers, _ or -' });
   }
 
-  // Felix if you add 2FA you'll probably find yourself here, This section is the current way I check emails validity
+  // Lowercase like the User model stores it, so Bob@Mail.com and bob@mail.com are the same address
+  const mail = email.trim().toLowerCase();
   // A simple email check: something@something.something, with no spaces (\S = any non-space character, + = one or more)
-  if (!/^\S+@\S+\.\S+$/.test(email.trim())) {
+  // The real check is the code: only someone who can read this inbox can finish signing up
+  if (!/^\S+@\S+\.\S+$/.test(mail) || mail.length > 254) {
     // Reject obviously invalid emails
     return res.status(400).json({ error: 'Enter a valid email address' });
   }
@@ -178,28 +210,137 @@ authRouter.post('/register', credentialLimiter, async (req, res) => {
     return res.status(400).json({ error: 'Password must be 8–72 characters' });
   }
 
-  // Everything below talks to the database, which can fail, so it's wrapped in try/catch
+  // Everything below talks to the database or Gmail, which can fail, so it's wrapped in try/catch
   try {
-    // Hash the password. 12 is the "cost": bcrypt repeats its work 2^12 = 4,096 times, so each guess takes a hacker real time
+    // Check the name and email are free BEFORE emailing, so nobody waits for a code they can't use
+    // (verify checks again, in case someone else takes them during those 10 minutes)
+    if (await User.exists({ $or: [{ username: name }, { email: mail }] })) {
+      // 409 = "Conflict"
+      return res.status(409).json({ error: 'Username or email already taken' });
+    }
+    // Hash the password now, so the plain password never sits in memory while we wait for the code
+    // 12 is the "cost": bcrypt repeats its work 2^12 = 4,096 times, so each guess takes a hacker real time
     // bcrypt also adds a random salt, so two users with the same password get different hashes
     const passwordHash = await bcrypt.hash(password, 12);
-    // Save the new user in MongoDB. Only the hash is stored, never the password itself, DO NOT STORE THE PASSWORD
-    const user = await User.create({ username: name, email: email.trim(), passwordHash });
-    // Log them in right away set the cookie to a freshly signed token.
-    res.cookie(COOKIE_NAME, sign(user.id, user.username), { ...cookieOptions(req), maxAge: SESSION_MS });
-    // Send back the username so the page can show the user they are signed in
-    res.status(201).json({ username: user.username });
+
+    // Remember the sign-up (in memory, NOT in MongoDB) and make its code
+    const started = startSignup(name, mail, passwordHash);
+    if (!started.ok) {
+      // 429 = "Too Many Requests"
+      if (started.reason === 'cooldown') {
+        return res
+          .status(429)
+          .json({ error: `A code was just sent. Wait ${started.retryInS} s to ask again.`, retryInS: started.retryInS });
+      }
+      if (started.reason === 'username_pending') {
+        return res.status(409).json({ error: 'Someone is signing up with that username right now. Pick another.' });
+      }
+      // 503 = "Service Unavailable"
+      return res.status(503).json({ error: 'Too many sign-ups at once. Try again in a few minutes.' });
+    }
+
+    // Email the code. If Gmail fails, forget the sign-up so the player can simply try again
+    try {
+      await sendVerificationCode(mail, started.code, name, CODE_TTL_S / 60);
+    } catch (err) {
+      dropSignup(started.id);
+      console.error('[register] could not send the code email:', (err as Error).message);
+      // 502 = "Bad Gateway": something we depend on (Gmail) failed
+      return res.status(502).json({ error: 'Could not send the email. Check the address and try again.' });
+    }
+
+    // 202 = "Accepted": the request is fine but not finished (the code still has to come back).
+    // signupId tells /register/verify which sign-up the code belongs to. No cookie yet: not logged in
+    res.status(202).json({ signupId: started.id, email: mail, expiresInS: CODE_TTL_S, resendInS: RESEND_S });
   // If anything above threw an error, we end up here and "err: any" because errors can be any shape at this point
   } catch (err: any) {
-    // MongoDB error code 11000 is "duplicate key" the username or email is already used both have to be unique
-    if (err?.code === 11000) return res.status(409).json({ error: 'Username or email already taken' });
-    // if Mongoose rejected the data then it breaks a rule in the User schema
-    if (err?.name === 'ValidationError') return res.status(400).json({ error: 'Invalid username or email' });
     // Something unexpected so print the full error in the server terminal and prepare to cry as you dont know why its broken
     console.error('[register]', err);
     // only tell the browser a generic message, Internal Server Error, never internal details
     res.status(500).json({ error: 'Server error' });
   }
+});
+
+// POST /api/auth/register/verify: step 2 of sign-up. The browser sends { signupId, code }.
+// A right code is the ONLY way an account gets created and saved in MongoDB.
+// credentialLimiter counts the wrong codes per IP, and each sign-up only allows MAX_ATTEMPTS of them
+authRouter.post('/register/verify', credentialLimiter, async (req, res) => {
+  const { signupId, code } = req.body ?? {};
+  // Same NoSQL-injection protection as above: both must be plain text
+  if (typeof signupId !== 'string' || typeof code !== 'string') {
+    return res.status(400).json({ error: 'Invalid input' });
+  }
+  // Allow "123 456" by removing spaces, then insist on exactly 6 digits
+  const typed = code.replace(/\s/g, '');
+  if (!/^\d{6}$/.test(typed)) {
+    return res.status(400).json({ error: 'Enter the 6-digit code from the email' });
+  }
+
+  const result = checkCode(signupId, typed);
+  if (!result.ok) {
+    if (result.reason === 'wrong') {
+      const tries = result.attemptsLeft === 1 ? '1 try' : `${result.attemptsLeft} tries`;
+      return res.status(400).json({ error: `That code is wrong. ${tries} left.`, attemptsLeft: result.attemptsLeft });
+    }
+    // "restart: true" tells the page to go back to the first step
+    if (result.reason === 'locked') {
+      return res.status(429).json({ error: 'Too many wrong codes. Start the sign-up again.', restart: true });
+    }
+    // 410 = "Gone": the sign-up expired (10 minutes), or the server restarted
+    return res.status(410).json({ error: 'This code has expired. Start the sign-up again.', restart: true });
+  }
+
+  try {
+    const { username, email, passwordHash } = result.signup;
+    // NOW save the new user in MongoDB. Only the hash is stored, never the password itself, DO NOT STORE THE PASSWORD
+    const user = await User.create({ username, email, passwordHash });
+    // The account exists, so the waiting sign-up can go
+    dropSignup(signupId);
+    // Log them in right away: set the cookie to a freshly signed token
+    res.cookie(COOKIE_NAME, sign(user.id, user.username), { ...cookieOptions(req), maxAge: SESSION_MS });
+    // 201 = "Created". Send back the username so the page can show they are signed in
+    res.status(201).json({ username: user.username });
+  } catch (err: any) {
+    // MongoDB error code 11000 is "duplicate key": someone else took the username or email while this code was waiting
+    if (err?.code === 11000) {
+      dropSignup(signupId);
+      return res
+        .status(409)
+        .json({ error: 'That username or email was just taken by someone else. Start again with another.', restart: true });
+    }
+    // if Mongoose rejected the data then it breaks a rule in the User schema
+    if (err?.name === 'ValidationError') {
+      dropSignup(signupId);
+      return res.status(400).json({ error: 'Invalid username or email', restart: true });
+    }
+    console.error('[register/verify]', err);
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// POST /api/auth/register/resend: the "Send a new code" button. The browser sends { signupId }.
+// Makes a fresh code (the old one stops working) and emails it, at most once a minute
+authRouter.post('/register/resend', emailLimiter, async (req, res) => {
+  const { signupId } = req.body ?? {};
+  if (typeof signupId !== 'string') {
+    return res.status(400).json({ error: 'Invalid input' });
+  }
+  const result = newCodeFor(signupId);
+  if (!result.ok) {
+    if (result.reason === 'cooldown') {
+      return res
+        .status(429)
+        .json({ error: `Wait ${result.retryInS} s before asking for another code.`, retryInS: result.retryInS });
+    }
+    return res.status(410).json({ error: 'This sign-up has expired. Start again.', restart: true });
+  }
+  try {
+    await sendVerificationCode(result.email, result.code, result.username, CODE_TTL_S / 60);
+  } catch (err) {
+    console.error('[register/resend] could not send the code email:', (err as Error).message);
+    return res.status(502).json({ error: 'Could not send the email. Try again in a minute.' });
+  }
+  res.json({ expiresInS: CODE_TTL_S, resendInS: RESEND_S });
 });
 
 // POST /api/auth/login, also rate limited
@@ -245,4 +386,4 @@ authRouter.get('/me', (req, res) => {
   // readUser(req) are they user or null "?.username" gets the name only if there is a user
   // "?? null" turns "undefined" into null, so the reply is always { username: "name" } or { username: null }
   res.json({ username: readUser(req)?.username ?? null });
-});
+});

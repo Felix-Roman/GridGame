@@ -4,14 +4,14 @@
 // it keeps the list, makes sure an offer is only bought once, and tells the buyer and seller when money changes hands. 
 // Each player's own browser applies the power to their grid while the contract is active
 //
-// Pricing uses the same game clock as the frontend battery (engine.ts):
-// energy (kWh) = power (kW) * duration (s) * TIME_SCALE / 3600
+// Pricing uses the same /60 as the frontend battery (engine.ts, from the LabVIEW battery calc):
+// energy (kWh) = power (kW) * duration (s) * TIME_SCALE / 3600 = power * duration / 60
 // =============================================================================
 import crypto from 'crypto';
 
 // How many game seconds pass per real second, used in the price formula
-// MUST MATCH SIM.TIME_SCALE in frontend/src/game/engine.ts
-export const TIME_SCALE = 90;
+// MUST MATCH GAME_SECONDS_PER_SECOND in frontend/src/game/engine.ts (3600 / SIM.BATTERY_DIVISOR = 60)
+export const TIME_SCALE = 60;
 // Each player can have at most 5 unsold offers at once
 const MAX_OPEN_PER_SELLER = 5;
 // The list is trimmed to about 40 contracts by removing old finished ones, so it can't grow forever

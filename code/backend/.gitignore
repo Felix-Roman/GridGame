@@ -1,0 +1,4 @@
+node_modules
+dist
+# Secrets: the JWT secret and the Gmail App Password. Commit .env.example instead
+.env

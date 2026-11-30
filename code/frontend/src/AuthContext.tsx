@@ -7,6 +7,27 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
 export const API_URL: string = import.meta.env.VITE_API_URL ?? '';
 
+// A sign-up waiting for the code we emailed. The account does not exist yet
+export interface PendingSignup {
+  // Sent back with the code so the server knows which sign-up it belongs to
+  signupId: string;
+  // Where the code went (lowercase)
+  email: string;
+  // Seconds until the code stops working (600 = 10 minutes)
+  expiresInS: number;
+  // Seconds until "Send a new code" may be pressed
+  resendInS: number;
+}
+
+// What verifySignup and resendCode answer when something goes wrong.
+// restart = the sign-up is gone (expired, too many wrong codes), so go back to the first step
+export interface SignupError {
+  error: string;
+  restart?: boolean;
+  // Seconds to wait before asking for another code
+  retryInS?: number;
+}
+
 // The shape of what the context provides orwhat useAuth() returns
 interface AuthCtx {
   // username, or null if they are a guest or logged out
@@ -15,8 +36,13 @@ interface AuthCtx {
   // wrongly treat you as logged out for a split second on page load
   loading: boolean;
   login: (u: string, p: string) => Promise<string | null>;
-  // Sign up with username, email, password
-  register: (u: string, e: string, p: string) => Promise<string | null>;
+  // Sign-up step 1: username, email, password. The server emails a code.
+  // Returns the waiting sign-up, or the error text to show
+  register: (u: string, e: string, p: string) => Promise<PendingSignup | string>;
+  // Sign-up step 2: the code from the email. Creates the account and logs in. Returns null on success
+  verifySignup: (signupId: string, code: string) => Promise<SignupError | null>;
+  // Email a fresh code. Returns the new resend wait in seconds, or an error
+  resendCode: (signupId: string) => Promise<{ resendInS: number } | SignupError>;
   // Log out
   logout: () => Promise<void>;
 }
@@ -26,7 +52,7 @@ const Ctx = createContext<AuthCtx>(null!);
 // The hook pages use
 export const useAuth = () => useContext(Ctx);
 
-// A shared helper for the three POST requests /api/auth/login, /register, /logout
+// A shared helper for the POST requests /api/auth/login, /register, /register/verify, /register/resend, /logout
 async function post(path: string, body?: object) {
   // fetch throws if the server can't be reached
   try {
@@ -81,11 +107,30 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // null for success otherwise the server's message, or a generic one
     return ok ? null : data.error ?? 'Login failed';
   };
-  // Sign up. Same pattern, with an email too. The server logs you in straight away on success
-  const register = async (u: string, e: string, p: string) => {
+  // Sign-up step 1. The server checks the details and emails a code; you are NOT logged in yet
+  const register = async (u: string, e: string, p: string): Promise<PendingSignup | string> => {
     const { ok, data } = await post('register', { username: u, email: e, password: p });
-    if (ok) setUsername(data.username);
-    return ok ? null : data.error ?? 'Sign-up failed';
+    if (ok && typeof data.signupId === 'string') return data as PendingSignup;
+    return data.error ?? 'Sign-up failed';
+  };
+  // Sign-up step 2. A right code creates the account, and the server logs you in straight away
+  const verifySignup = async (signupId: string, code: string): Promise<SignupError | null> => {
+    const { ok, data } = await post('register/verify', { signupId, code });
+    if (ok) {
+      setUsername(data.username);
+      return null;
+    }
+    return { error: data.error ?? 'Could not check the code', restart: data.restart === true };
+  };
+  // "Send a new code". The old code stops working
+  const resendCode = async (signupId: string): Promise<{ resendInS: number } | SignupError> => {
+    const { ok, data } = await post('register/resend', { signupId });
+    if (ok) return { resendInS: typeof data.resendInS === 'number' ? data.resendInS : 60 };
+    return {
+      error: data.error ?? 'Could not send a new code',
+      restart: data.restart === true,
+      retryInS: typeof data.retryInS === 'number' ? data.retryInS : undefined,
+    };
   };
   // Log out: ask the server to delete the cookie, then forget the name here
   const logout = async () => {
@@ -95,6 +140,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setUsername(null);
   };
 
-  // Share the state and the three functions with everything inside, then draw the children
-  return <Ctx.Provider value={{ username, loading, login, register, logout }}>{children}</Ctx.Provider>;
-}
+  // Share the state and the functions with everything inside, then draw the children
+  return (
+    <Ctx.Provider value={{ username, loading, login, register, verifySignup, resendCode, logout }}>
+      {children}
+    </Ctx.Provider>
+  );
+}

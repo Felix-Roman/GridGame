@@ -39,6 +39,8 @@ import { connectDB } from './db';
 import { authRouter } from './auth';
 import { gamesRouter } from './games';
 import { attachGameSockets } from './gameSocket';
+// Checks the Gmail login used for sign-up codes
+import { checkMailer } from './mailer';
 
 // Creates the Express application so I can add middleware and routes to it
 const app = express();
@@ -164,6 +166,8 @@ connectDB()
       console.log(`Grid Game server listening on http://localhost:${config.port}`);
       // A reminder when only the API is running
       if (!fs.existsSync(indexHtml)) console.log('(API only: website not built yet)');
+      // Log in to Gmail once to check GMAIL_USER / GMAIL_APP_PASSWORD. Only logs; never stops the server
+      void checkMailer();
     });
   })
   .catch((err) => {
@@ -207,4 +211,4 @@ function shutdown(signal: string) {
 // SIGINT = "interrupt", sent when you press Ctrl+C in the terminal.
 process.on('SIGINT', () => shutdown('SIGINT'));
 // SIGTERM = "terminate", sent by pm2 (on AWS) and other tools when they restart or stop the server.
-process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));

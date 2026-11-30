@@ -94,3 +94,63 @@
 .wrapper .form-links a {
     color: #2563eb;
 }
+
+/* ---- Sign-up step 2: the email code (CreateAccount.tsx) ---- */
+
+/* Grey explanation text */
+.wrapper .form-note {
+    margin: 0;
+    text-align: center;
+    font-size: 0.9rem;
+    line-height: 1.4;
+    color: #64748b;
+}
+
+.wrapper .form-note strong {
+    color: #1e293b;
+    word-break: break-all;
+}
+
+/* The 6-digit code box: big, centred, spaced out */
+.wrapper input.code-input {
+    text-align: center;
+    font-size: 1.6rem;
+    letter-spacing: 0.4em;
+    font-family: ui-monospace, Consolas, monospace;
+}
+
+.wrapper input.code-input::placeholder {
+    color: #cbd5e1;
+}
+
+/* "Send a new code": an outlined button under the main one */
+.wrapper button.secondary {
+    margin-top: 0;
+    background-color: transparent;
+    color: #2563eb;
+    border: 1px solid #cbd5e1;
+}
+
+.wrapper button.secondary:hover:not(:disabled),
+.wrapper button.secondary:active:not(:disabled) {
+    background-color: #eff6ff;
+}
+
+/* While the countdown runs the button is disabled; show "not allowed", not the busy cursor */
+.wrapper button.secondary:disabled {
+    cursor: not-allowed;
+}
+
+/* "Use a different email": a button that looks like the links next to it */
+.wrapper button.link-button,
+.wrapper button.link-button:hover:not(:disabled),
+.wrapper button.link-button:active:not(:disabled) {
+    margin: 0;
+    padding: 0;
+    background: none;
+    border: none;
+    color: #2563eb;
+    font: inherit;
+    text-decoration: underline;
+    cursor: pointer;
+}
