@@ -71,7 +71,7 @@
             FrontEndPathTextBox.Name = "FrontEndPathTextBox";
             FrontEndPathTextBox.Size = new Size(450, 31);
             FrontEndPathTextBox.TabIndex = 3;
-            FrontEndPathTextBox.Text = "D:\\OneDrive\\Desktop\\CPTS421 GridGame\\GridGame2026Git\\code\\frontend";
+            FrontEndPathTextBox.Text = "D:\\OneDrive\\Desktop\\CPTS421 GridGame\\GridGame2026Git2\\GridGame\\code\\frontend";
             // 
             // BackEndPathTextBox
             // 
@@ -79,7 +79,7 @@
             BackEndPathTextBox.Name = "BackEndPathTextBox";
             BackEndPathTextBox.Size = new Size(450, 31);
             BackEndPathTextBox.TabIndex = 4;
-            BackEndPathTextBox.Text = "D:\\OneDrive\\Desktop\\CPTS421 GridGame\\GridGame2026Git\\code\\backend";
+            BackEndPathTextBox.Text = "D:\\OneDrive\\Desktop\\CPTS421 GridGame\\GridGame2026Git2\\GridGame\\code\\backend";
             // 
             // FrontEndDirectoryPathLabel
             // 
