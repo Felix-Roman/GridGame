@@ -35,8 +35,10 @@ export type PlayerData = {
 };
 
 // One power contract on the Market tab (matches Contract in backend/src/market.ts).
-// A contract is always in exactly one of these four states ("|" means "or"). Any other text is a compile error.
-export type ContractStatus = 'open' | 'active' | 'done' | 'cancelled';
+// A contract is always in exactly one of these five states ("|" means "or"). Any other text is a compile error.
+//   open = waiting for a buyer, active = running, done = ran its full time,
+//   ended = stopped early because the buyer's or seller's grid failed (no refund), cancelled = withdrawn before anyone bought it
+export type ContractStatus = 'open' | 'active' | 'done' | 'ended' | 'cancelled';
 // The contract itself, as the server sends it.
 export type Contract = {
   // Short random id; the Buy and Cancel buttons send it back to the server.
@@ -48,12 +50,24 @@ export type Contract = {
   // Power in kW, and how long it runs in real seconds.
   powerKw: number;
   durationS: number;
-  // Price per kWh, and the full price (worked out by the server).
-  pricePerKwh: number;
+  // The full price the seller asked for, and that price per kWh (worked out by the server, only for display).
   totalPrice: number;
+  pricePerKwh: number;
   // Where it is in its life.
   status: ContractStatus;
   endsAt: number | null; // server clock in miliseconds
+  // Why it ended early or was withdrawn by the server, like "Michael's grid failed". null otherwise
+  endedReason: string | null;
+};
+
+// What the "Offer a contract" form sends to the server (checked again in backend/src/market.ts makeOffer)
+export type OfferInput = {
+  // Power in kW, delivered every second the contract runs
+  powerKw: number;
+  // How long it runs, in real seconds (20 s to 15 min)
+  durationS: number;
+  // The full price in dollars ($0 to $1,000,000), paid all at once when someone buys it
+  totalPrice: number;
 };
 
 // What the player owns

@@ -21,7 +21,7 @@ import type { Server } from 'socket.io';
 import bcrypt from 'bcryptjs';
 import { COOKIE_NAME, verifyToken } from './auth';
 import { allGames, cleanName, clearLobbyDirty, getGame, listGames, lobbyIsDirty, markLobbyDirty, maxPlayers, playersOf, sweepEmptyGames, type GameRoom, type PlayerState, } from './games';
-import { acceptOffer, cancelOffer, cancelOffersBy, expireContracts, makeOffer, publicContracts } from './market';
+import { acceptOffer, cancelOffer, cancelOffersBy, endContractsFor, expireContracts, makeOffer, publicContracts } from './market';
 
 // The name of the Socket.IO room for everyone looking at the Home/Account page
 const LOBBY_ROOM = 'lobby:list';
@@ -329,7 +329,17 @@ export function attachGameSockets(io: Server) {
       s.frequency = num(d.frequency, 0, 1000) ?? s.frequency;
       s.batteryCapacity = num(d.batteryCapacity, 0, 1e9) ?? s.batteryCapacity;
       // tripped must be exactly true or false
-      if (typeof d.tripped === 'boolean') s.tripped = d.tripped;
+      if (typeof d.tripped === 'boolean') {
+        // Was the grid up before this message? Then this is the moment it failed
+        const justTripped = d.tripped && !s.tripped;
+        s.tripped = d.tripped;
+        // The grid just failed: every running contract this player is in ends now, for both sides,
+        // and their unsold offers are withdrawn. No money moves back, the seller keeps the payment
+        if (justTripped) {
+          const ended = endContractsFor(game.market, s.username);
+          if (ended > 0) console.log(`${s.username}'s grid failed in ${game.name} [${game.id}], stopped ${ended} contract(s)`);
+        }
+      }
       // The automatic-control gains, if sent, as an object
       if (d.pid && typeof d.pid === 'object') {
         // Treat it as an object with fields to check
@@ -366,7 +376,7 @@ export function attachGameSockets(io: Server) {
       }
     };
 
-    // "Sell power" the browser sends powerKw, durationS, pricePerKwh and waits for a reply
+    // "Sell power" the browser sends powerKw, durationS, totalPrice and waits for a reply
     socket.on('market_offer', (payload: unknown, ack: unknown) => {
       // Use the reply function if there is one otherwise a do-nothing function so calling reply never crashes
       const reply = typeof ack === 'function' ? (ack as (r: unknown) => void) : () => {};
@@ -374,6 +384,8 @@ export function attachGameSockets(io: Server) {
       const ctx = me();
       // Not in a game then refuse
       if (!ctx) return reply({ ok: false, error: 'Join the game first.' });
+      // A failed grid has nothing to sell
+      if (ctx.member.state.tripped) return reply({ ok: false, error: 'Your grid has failed. Restart it to trade again.' });
       // market.ts checks the numbers and records the offer under this player's name
       const res = makeOffer(ctx.game.market, ctx.member.state.username, payload);
       // Reply success, or pass on market.ts's error message
@@ -388,6 +400,8 @@ export function attachGameSockets(io: Server) {
       const ctx = me();
       // if they arent in a game then refuse
       if (!ctx) return reply({ ok: false, error: 'Join the game first.' });
+      // A failed grid can't take power
+      if (ctx.member.state.tripped) return reply({ ok: false, error: 'Your grid has failed. Restart it to trade again.' });
       // read the offer id from the payload or undefined if the payload isn't an object
       const id = payload && typeof payload === 'object' ? (payload as Record<string, unknown>).id : undefined;
       // Find that offer in this game's market

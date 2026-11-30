@@ -27,7 +27,7 @@ import { useParams, Navigate } from 'react-router-dom';
 // Socket is the TypeScript type for a connection object.
 import type { Socket } from 'socket.io-client';
 // "import type" pulls in only TypeScript types (no runtime code) that describe the shape of our data.
-import type { Contract, PidGains, PlayerData, ResourceState } from './types';
+import type { Contract, OfferInput, PidGains, PlayerData, ResourceState } from './types';
 // The simulation and its tuning numbers.
 import { SIM } from './engine';
 import { useGridSim } from './useGridSim';
@@ -111,6 +111,10 @@ export default function Game() {
   const [joinMessage, setJoinMessage] = useState<string | null>(null);
   // The name the server accepted for us
   const [myName, setMyName] = useState('');
+  // Goes up by one every time the server accepts us into the game (first join and every reconnect),
+  // so our numbers, including "tripped", are sent again straight away. After a reconnect the server
+  // starts a fresh record for us, and a failed grid's clock is stopped, so nothing else would resend it
+  const [joinCount, setJoinCount] = useState(0);
   // Lets the join screen's form re-run the join attempt
   const joinRef = useRef<() => void>(() => {});
   // Everyone in this room, as last broadcast by the server
@@ -134,7 +138,8 @@ export default function Game() {
   // Local clock minus server clock, so countdowns are right even if the clocks differ
   const [serverOffsetMs, setServerOffsetMs] = useState(0);
   const joined = phase === 'joined';
-  // Power from running contracts
+  // Power from running contracts. Only "active" ones count, so when the server ends a contract early
+  // (the other player's grid failed) the power stops here on the next market broadcast
   const activeKw = (role: 'buyer' | 'seller') =>
     contracts.filter((c) => c.status === 'active' && c[role] === myName).reduce((sum, c) => sum + c.powerKw, 0);
   const purchasedKw = activeKw('buyer');
@@ -180,6 +185,7 @@ export default function Game() {
             setMyName(res.name);
             setJoinMessage(null);
             setPhase('joined');
+            setJoinCount((n) => n + 1);
             return;
           }
           if (res.error === 'busy'){
@@ -245,6 +251,8 @@ export default function Game() {
   }, [resources.customerUnits, joined, tripped]);
 
   // Once a second (and whenever the score changes), send our numbers to the server so other players see them.
+  // It also sends the moment the grid trips (tripped is in the list below): the server then ends every
+  // running contract we're in, for us and the other player, and the seller keeps what they were paid
   useEffect(() => {
     // Only send once we're in the game and connected ("?." safely skips when socket is null).
     if (!joined || !socket?.connected) return;
@@ -259,7 +267,7 @@ export default function Game() {
     });
   // sim is left out on purpose: it changes 10x a second, and the clock already triggers a send every second.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [localScore, secondsPassed, socket, joined, tripped, gains, resources.storageUnits]);
+  }, [localScore, secondsPassed, socket, joined, joinCount, tripped, gains, resources.storageUnits]);
 
   // If the URL had no room code, send the player back to the Home page. This is after all hooks on purpose.
   if (!roomId) return <Navigate to="/" replace />;
@@ -301,7 +309,7 @@ export default function Game() {
   };
 
   // Market actions the server checks and records them, then tells everyone
-  const handleOffer = async (offer: { powerKw: number; durationS: number; pricePerKwh: number }) => {
+  const handleOffer = async (offer: OfferInput) => {
     if (!socket?.connected) return 'Not connected to the server.';
     const res = await request<{ ok: boolean; error?: string }>(socket, 'market_offer', offer);
     return res.ok ? null : res.error ?? 'Could not post the offer.';

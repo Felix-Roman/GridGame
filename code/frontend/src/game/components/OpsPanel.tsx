@@ -8,7 +8,7 @@
 // =============================================================================
 
 import { useState } from 'react';
-import type { Contract, ResourceState } from '../types';
+import type { Contract, OfferInput, ResourceState } from '../types';
 // Live simulation values and chart history
 import type { HistoryPoint, SimSnapshot } from '../useGridSim';
 // The icon component
@@ -46,7 +46,7 @@ type Props = {
   contracts: Contract[];
   myName: string;
   serverOffsetMs: number;
-  onOffer: (o: { powerKw: number; durationS: number; pricePerKwh: number }) => Promise<string | null>;
+  onOffer: (o: OfferInput) => Promise<string | null>;
   onAccept: (id: string) => Promise<string | null>;
   onCancel: (id: string) => void;
 };
