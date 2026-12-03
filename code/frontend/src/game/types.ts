@@ -118,6 +118,11 @@ export const ASSET_PRICES = {
   hydro: 1000, // one hydro generator
 };
 
+// The five tabs of the Operations panel (OpsPanel.tsx), in display order.
+// Here instead of in OpsPanel.tsx so the admin's mirror (mirror.ts) can check a tab name it receives
+export const OPS_TAB_KEYS = ['overview', 'genload', 'security', 'market', 'assets'] as const;
+export type OpsTabKey = (typeof OPS_TAB_KEYS)[number];
+
 // What the player owns
 export interface ResourceState {
   // battery capacity

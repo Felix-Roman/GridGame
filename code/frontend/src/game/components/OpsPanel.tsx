@@ -7,8 +7,7 @@
 // Only the content under the tabs scrolls
 // =============================================================================
 
-import { useState } from 'react';
-import type { Contract, OfferInput, ResourceState, SecurityView } from '../types';
+import type { Contract, OfferInput, OpsTabKey, ResourceState, SecurityView } from '../types';
 // Live simulation values and chart history
 import type { HistoryPoint, SimSnapshot } from '../useGridSim';
 // The icon component
@@ -21,8 +20,8 @@ import MarketTab from './tabs/MarketTab';
 import AssetsTab from './tabs/AssetsTab';
 import SecurityTab from './tabs/SecurityTab';
 
-// The five allowed tab keys, Using a type means a typo like 'asset' is a compile error
-type TabKey = 'overview' | 'genload' | 'security' | 'market' | 'assets';
+// The five allowed tab keys (OPS_TAB_KEYS in types.ts), Using a type means a typo like 'asset' is a compile error
+type TabKey = OpsTabKey;
 
 // The tab row, in display order
 const tabs: TabDef<TabKey>[] = [
@@ -57,12 +56,17 @@ type Props = {
   onStopAttack: () => Promise<string | null>;
   // 1 normally, 2 while a "double costs" attack is on. The shop shows prices times this
   costFactor: number;
+  // Which tab is open, and the function that changes it. Game.tsx keeps this so an admin's
+  // mirror of your screen (AdminConsole.tsx) can show the same tab you're on
+  active: TabKey;
+  onActiveChange: (tab: TabKey) => void;
 };
 
 // The component. "props" keeps all inputs together so they can be passed along as props.score etc.
 export default function OpsPanel(props: Props) {
-  // Which tab is open. Starts on Assets, since buying is the most common action.
-  const [active, setActive] = useState<TabKey>('assets');
+  // Which tab is open (Game.tsx starts it on Assets, since buying is the most common action)
+  const active = props.active;
+  const setActive = props.onActiveChange;
 
   // Draws the panel.
   return (

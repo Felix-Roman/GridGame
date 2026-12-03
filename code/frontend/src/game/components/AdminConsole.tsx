@@ -11,13 +11,29 @@
 // needs coverage), you remove it here, or their grid trips and they restart.
 //
 // Admins are invisible to players: they aren't in the player list or the lobby's player count.
+//
+// "View grid" on a card swaps the console for a live, read-only mirror of that player's screen, drawn
+// by the same GridScreen.tsx the player sees, from the frames their browser streams (mirror.ts).
+// Everything in the mirror is switched off ("inert"); the bar above it has Back to console and
+// the attack controls for that player, so you can attack and watch the effect at the same time.
 // =============================================================================
 
-import { useId, useState, type FormEvent } from 'react';
+import { Component, useId, useState, type FormEvent, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import Icon from './Icon';
 import { EmptyState } from './Tabs';
-import { formatMoney, frequencyStatus, isAttacked, type AdminPlayer, type AttackKind } from '../types';
+import GridScreen from './GridScreen';
+import {
+  NO_ATTACKS,
+  formatMoney,
+  frequencyStatus,
+  isAttacked,
+  type AdminPlayer,
+  type AttackKind,
+  type Contract,
+  type PlayerData,
+} from '../types';
+import type { MirrorScreen } from '../mirror';
 import { formatCountdown, secondsUntil, useNow } from '../useNow';
 import '../security.css';
 
@@ -38,6 +54,16 @@ type Props = {
   onAttack: (target: string, kind: AttackKind, value: boolean | number) => Promise<string | null>;
   // Remove every attack from one grid
   onClear: (target: string) => Promise<string | null>;
+  // ---- View grid ----
+  // The player list exactly as players see it, and the game's contracts, for drawing the mirror
+  roster: PlayerData[];
+  contracts: Contract[];
+  // Whose screen is being viewed (null = the console), the latest mirror of it, and any error
+  viewing: string | null;
+  mirror: MirrorScreen | null;
+  viewError: string | null;
+  // Start viewing a player, or null to go back to the console
+  onView: (name: string | null) => void;
 };
 
 // kW with commas and at most one decimal
@@ -49,11 +75,15 @@ function readKw(text: string) {
   return cleaned === '' ? NaN : Number(cleaned);
 }
 
-export default function AdminConsole({ roomId, gameName, adminName, connected, players, serverOffsetMs, onAttack, onClear }: Props) {
+export default function AdminConsole(props: Props) {
+  const { roomId, gameName, adminName, connected, players, serverOffsetMs, onAttack, onClear, viewing, onView } = props;
   // Redraws every second so the coverage countdowns move
   const now = useNow(1000);
   // How many grids are under attack right now, for the heading
   const attackedCount = players.filter((p) => isAttacked(p.attacks)).length;
+
+  // Viewing someone's screen: the mirror replaces the console
+  if (viewing !== null) return <MirrorView {...props} viewing={viewing} />;
 
   return (
     // gg-app gives this screen the same colors and fonts as the game
@@ -94,7 +124,7 @@ export default function AdminConsole({ roomId, gameName, adminName, connected, p
           <div className="gg-admin-grid">
             {players.map((p) => (
               // key = the name, which is unique in a game
-              <GridCard key={p.name} player={p} offsetMs={serverOffsetMs} now={now} onAttack={onAttack} onClear={onClear} />
+              <GridCard key={p.name} player={p} offsetMs={serverOffsetMs} now={now} onAttack={onAttack} onClear={onClear} onView={() => onView(p.name)} />
             ))}
           </div>
         )}
@@ -110,12 +140,15 @@ function GridCard({
   now,
   onAttack,
   onClear,
+  onView,
 }: {
   player: AdminPlayer;
   offsetMs: number;
   now: number;
   onAttack: Props['onAttack'];
   onClear: Props['onClear'];
+  // Shows the "View grid" button when given. Left out in the mirror's own attack panel
+  onView?: () => void;
 }) {
   // A unique prefix for this card's element ids (names can contain spaces, so they can't be ids)
   const id = useId();
@@ -236,10 +269,176 @@ function GridCard({
 
       {error && <p className="gg-form-error" role="alert">{error}</p>}
       <div className="gg-form-foot">
+        {onView && (
+          <button type="button" className="gg-btn primary" onClick={onView}>
+            <Icon name="grid" /> View grid
+          </button>
+        )}
         <button type="button" className="gg-btn" disabled={busy || !attacked} onClick={() => run(() => onClear(p.name))}>
           Remove all attacks
         </button>
       </div>
     </section>
   );
+}
+
+// Does nothing. The mirror is read-only, so every button in it gets one of these
+const noop = () => {};
+const noopAsync = async () => null;
+
+// How long without a frame before the mirror stops saying "Live". A player's browser slows its
+// timers to about once a second when their tab is in the background, which still counts as live
+const STALE_MS = 2500;
+
+// The live mirror of one player's screen, with a bar on top
+function MirrorView({
+  roomId,
+  connected,
+  players,
+  serverOffsetMs,
+  onAttack,
+  onClear,
+  roster,
+  contracts,
+  viewing,
+  mirror,
+  viewError,
+  onView,
+}: Props & { viewing: string }) {
+  // Redraws twice a second so "No update for 5 s" counts up
+  const now = useNow(500);
+  // The attack controls panel, open or closed
+  const [attacksOpen, setAttacksOpen] = useState(false);
+  // This player's security and attacks, from admin_state. Missing = they left the game
+  const target = players.find((p) => p.name === viewing);
+  // Seconds since the last frame, or null before the first one
+  const ageS = mirror ? Math.max(0, Math.floor((now - mirror.receivedAt) / 1000)) : null;
+  const live = mirror !== null && now - mirror.receivedAt < STALE_MS;
+
+  // The short status next to the name
+  const status = viewError
+    ? viewError
+    : !target
+      ? `${viewing} has left the game`
+      : !mirror
+        ? 'Connecting…'
+        : live
+          ? 'Live'
+          : `No update for ${ageS} s (their tab may be in the background, or their connection dropped)`;
+
+  return (
+    // gg-app for the colors and fonts. gg-mirror-mode lays it out as the bar and the stage
+    <div className="gg-app gg-admin gg-mirror-mode">
+      <div className="gg-mirror-bar">
+        <button type="button" className="gg-btn" onClick={() => onView(null)}>
+          ← Back to console
+        </button>
+        <div className="gg-mirror-title">
+          <strong>{viewing}'s screen</strong>
+          {/* role="status" reads changes out loud, like "has left the game" */}
+          <span className={`gg-mirror-status${live ? ' live' : ''}`} role="status">
+            {live && <i aria-hidden="true" />}
+            {status}
+          </span>
+        </div>
+        <span className="gg-muted gg-mirror-note">Read-only. You see exactly what they see.</span>
+        {/* YOUR connection. The "Online" in the mirrored top bar below is theirs */}
+        <span className={`gg-conn${connected ? ' online' : ''}`}>
+          <i aria-hidden="true" />
+          {connected ? "You're online" : "You're offline"}
+        </span>
+        {target && (
+          <button
+            type="button"
+            className={`gg-btn${isAttacked(target.attacks) ? ' danger' : ''}`}
+            aria-expanded={attacksOpen}
+            aria-controls="mirror-attacks"
+            onClick={() => setAttacksOpen((o) => !o)}
+          >
+            <Icon name="shield" /> Attack controls{isAttacked(target.attacks) ? ' · on' : ''}
+          </button>
+        )}
+      </div>
+
+      <div className="gg-mirror-stage">
+        {/* inert: nothing in the mirror can be clicked, focused or typed in */}
+        <div className="gg-mirror-screen" inert>
+          {mirror ? (
+            // If a frame ever makes the screen crash, show a message instead of losing the console
+            <MirrorBoundary key={viewing}>
+              <GridScreen
+                roomId={roomId}
+                // "Online" in their top bar while their frames keep arriving
+                connected={live}
+                players={roster}
+                myName={mirror.name}
+                rosterOpen={mirror.rosterOpen}
+                onToggleRoster={noop}
+                opsTab={mirror.opsTab}
+                onOpsTabChange={noop}
+                score={mirror.score}
+                timeSeconds={mirror.timeSeconds}
+                resources={mirror.resources}
+                sim={mirror.sim}
+                history={mirror.history}
+                autoOn={mirror.autoOn}
+                gains={mirror.gains}
+                manualDial={mirror.manualDial}
+                onDialChange={noop}
+                onGainsChange={noop}
+                onToggleAuto={noop}
+                onBuyStorage={noop}
+                onBuyWind={noop}
+                onBuyHydro={noop}
+                onAddCustomer={noop}
+                contracts={contracts}
+                serverOffsetMs={serverOffsetMs}
+                onOffer={noopAsync}
+                onAccept={noopAsync}
+                onCancel={noop}
+                // Their Security tab shows what the server knows, the same thing their own browser was sent
+                security={{ coveredUntil: target?.coveredUntil ?? 0, attacks: target?.attacks ?? NO_ATTACKS }}
+                onBuySecurity={noopAsync}
+                onStopAttack={noopAsync}
+                costFactor={target?.attacks.doubleCosts ? 2 : 1}
+                onRestart={noop}
+              />
+            </MirrorBoundary>
+          ) : (
+            <EmptyState icon={<Icon name="grid" />} title={target ? `Waiting for ${viewing}'s screen…` : `${viewing} isn't in the game`}>
+              {target
+                ? 'Their game starts sending its screen as soon as it hears you are watching. This takes a moment.'
+                : 'Go back to the console to pick another grid.'}
+            </EmptyState>
+          )}
+        </div>
+
+        {/* The same attack card as the console, floating over the mirror */}
+        {attacksOpen && target && (
+          <div className="gg-mirror-drawer" id="mirror-attacks">
+            <GridCard player={target} offsetMs={serverOffsetMs} now={now} onAttack={onAttack} onClear={onClear} />
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// Catches a crash while drawing the mirror, so one bad frame can't take down the whole console.
+// React only offers this as a class component. key={viewing} above starts a fresh one per player
+class MirrorBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  render() {
+    if (this.state.failed) {
+      return (
+        <EmptyState icon={<Icon name="alert" />} title="Couldn't draw this screen">
+          Something in this player's game data couldn't be shown. Go back to the console and view them again.
+        </EmptyState>
+      );
+    }
+    return this.props.children;
+  }
 }

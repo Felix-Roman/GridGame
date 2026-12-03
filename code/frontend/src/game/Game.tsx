@@ -23,6 +23,11 @@
 // playing. There is no grid; the page shows the security console (AdminConsole.tsx) with every grid
 // and the attack controls. Players get attacked through the "security" event and fight back from the
 // Security tab (SecurityTab.tsx).
+//
+// The screen itself is drawn by GridScreen.tsx. An admin can "View grid" to see a live mirror of one
+// player's screen: the server sends that player "mirror_start", this file then sends a frame of the
+// screen 10 times a second until "mirror_stop", and the admin's copy of this file draws the frames
+// with the same GridScreen (see mirror.ts).
 // =============================================================================
 
 // React hooks: useEffect runs side effects (timers, sockets), useState stores values that redraw the screen when they change, useRef holds a value without redrawing.
@@ -32,22 +37,16 @@ import { useParams, Navigate } from 'react-router-dom';
 // Socket is the TypeScript type for a connection object.
 import type { Socket } from 'socket.io-client';
 // "import type" pulls in only TypeScript types (no runtime code) that describe the shape of our data.
-import type { AdminPlayer, AttackKind, Contract, OfferInput, PidGains, PlayerData, ResourceState, SecurityView } from './types';
+import type { AdminPlayer, AttackKind, Contract, OfferInput, OpsTabKey, PidGains, PlayerData, ResourceState, SecurityView } from './types';
 // Shop prices and the "no attacks" value
 import { ASSET_PRICES, NO_ATTACKS } from './types';
 // The simulation and its tuning numbers.
 import { SIM } from './engine';
 import { useGridSim } from './useGridSim';
-// The "Grid tripped" screen.
-import GameOver from './components/GameOver';
-// The bar across the top of the screen.
-import TopBar from './components/TopBar';
-// The collapsible list of players on the left.
-import PlayerRoster from './components/PlayerRoster';
-// The always-visible center panel: frequency gauge, battery, power dial, automatic control.
-import ControlDeck from './components/ControlDeck';
-// The right-hand panel with the Overview / Generation & load / Security / Market / Assets tabs.
-import OpsPanel from './components/OpsPanel';
+// The whole playing screen: top bar, players rail, control deck, Operations tabs and Game Over card.
+import GridScreen from './components/GridScreen';
+// Sending (players) and rebuilding (admins) live mirrors of a player's screen
+import { MIRROR_FRAME_MS, applyFrame, buildFrame, type MirrorScreen, type MirrorState } from './mirror';
 // The admins' screen: every grid in the game and the attack controls.
 import AdminConsole from './components/AdminConsole';
 // The "Joining… / enter password / can't join" screen shown before you're in.
@@ -139,6 +138,21 @@ export default function Game() {
   const [players, setPlayers] = useState<PlayerData[]>([]);
   // Whether the player list is expanded. Starts open on wide screens (1440px+), collapsed on smaller ones
   const [rosterOpen, setRosterOpen] = useState(() => window.innerWidth >= 1440);
+  // Which Operations tab is open. Starts on Assets, since buying is the most common action
+  const [opsTab, setOpsTab] = useState<OpsTabKey>('assets');
+  // Players: true while an admin is viewing our screen, so we stream frames of it (mirror.ts)
+  const [mirrorOn, setMirrorOn] = useState(false);
+  // Players: the next frame must be a keyframe (full chart history), and the time of the newest chart point sent
+  const keyframeRef = useRef(true);
+  const lastSentTRef = useRef(-1);
+  // Players: what the screen shows right now, refreshed after every redraw, read by the frame timer
+  const mirrorStateRef = useRef<MirrorState | null>(null);
+  // Admins: whose screen we're viewing (null = the console), their mirrored screen, and any error
+  const [viewing, setViewing] = useState<string | null>(null);
+  const [mirror, setMirror] = useState<MirrorScreen | null>(null);
+  const [viewError, setViewError] = useState<string | null>(null);
+  // The same name as "viewing", for the socket listener, which can't see the newest state
+  const viewingRef = useRef<string | null>(null);
   // The player's money/score. Starts at $1,200
   const [localScore, setLocalScore] = useState(START_SCORE);
   // How many seconds the game has been running
@@ -257,6 +271,19 @@ export default function Game() {
     s.on('market_trade', (t: { role: 'buyer' | 'seller'; amount: number }) => {
       setLocalScore((prev) => (t.role === 'buyer' ? prev - t.amount : prev + t.amount));
     });
+    // Players: an admin started viewing our screen. Send a keyframe first, then small frames
+    s.on('mirror_start', () => {
+      keyframeRef.current = true;
+      setMirrorOn(true);
+    });
+    // Players: nobody is viewing any more
+    s.on('mirror_stop', () => setMirrorOn(false));
+    // Admins: one frame of the screen we're viewing. Frames from anyone else (left over from the
+    // player we viewed before) are ignored
+    s.on('mirror_frame', (m: { name: string; frame: unknown }) => {
+      if (m?.name !== viewingRef.current) return;
+      setMirror((prev) => applyFrame(prev, m.name, m.frame));
+    });
     // The same player opened this game in another tab, so the server closed this one
     s.on('replaced', () => {
       setPhase('ended');
@@ -305,6 +332,50 @@ export default function Game() {
   // sim is left out on purpose: it changes 10x a second, and the clock already triggers a send every second.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [localScore, secondsPassed, socket, joined, watching, joinCount, tripped, gains, resources.storageUnits]);
+
+  // Players: keep the frame timer's copy of the screen up to date. No dependency list = after every redraw
+  useEffect(() => {
+    mirrorStateRef.current = {
+      sim,
+      history,
+      score: localScore,
+      timeSeconds: secondsPassed,
+      resources,
+      autoOn,
+      gains,
+      manualDial,
+      rosterOpen,
+      opsTab,
+    };
+  });
+
+  // Players: while an admin is viewing, send a frame of the screen every MIRROR_FRAME_MS
+  useEffect(() => {
+    if (!mirrorOn || !joined || watching || !socket) return;
+    const timer = setInterval(() => {
+      const state = mirrorStateRef.current;
+      if (!state || !socket.connected) return;
+      const h = state.history;
+      const lastT = h.length ? h[h.length - 1].t : -1;
+      // A keyframe when asked for one, or when the history went backwards (Restart cleared it)
+      const full = keyframeRef.current || lastT < lastSentTRef.current;
+      socket.emit('mirror_frame', buildFrame(state, full, lastSentTRef.current));
+      keyframeRef.current = false;
+      lastSentTRef.current = lastT;
+    }, MIRROR_FRAME_MS);
+    return () => clearInterval(timer);
+  }, [mirrorOn, joined, watching, socket]);
+
+  // Admins: tell the server whose screen we want, whenever that changes and again after a reconnect
+  // (joinCount goes up), since the server forgets viewers when a connection drops
+  useEffect(() => {
+    if (!watching || !socket?.connected) return;
+    viewingRef.current = viewing;
+    setViewError(null);
+    request<{ ok: boolean; error?: string }>(socket, 'admin_view', { target: viewing }).then((res) => {
+      if (!res.ok) setViewError(res.error ?? 'Could not view that grid.');
+    });
+  }, [viewing, watching, socket, joinCount]);
 
   // If the URL had no room code, send the player back to the Home page. This is after all hooks on purpose.
   if (!roomId) return <Navigate to="/" replace />;
@@ -388,6 +459,18 @@ export default function Game() {
         serverOffsetMs={serverOffsetMs}
         onAttack={handleAttack}
         onClear={handleClearAttacks}
+        // "View grid": the live mirror of one player's screen
+        roster={players}
+        contracts={contracts}
+        viewing={viewing}
+        mirror={mirror}
+        viewError={viewError}
+        onView={(name) => {
+          // Forget the old mirror straight away, the new player's keyframe arrives in a moment
+          viewingRef.current = name;
+          setMirror(null);
+          setViewing(name);
+        }}
       />
     );
   }
@@ -420,105 +503,43 @@ export default function Game() {
     }
   };
 
-  // Money earned per second, shown under the score in the top bar and in the Overview tab
-  const incomePerSecond = tripped ? 0 : SIM.INCOME_PER_CUSTOMER * resources.customerUnits;
-
-  // Everything below is what gets drawn on screen
+  // Everything below is what gets drawn on screen. GridScreen.tsx draws it, the same way it draws an
+  // admin's mirror of this screen
   return (
-    <div className="gg-app">
-      {/* The top bar. Each prop hands it a value to show, or a function to call when clicked. */}
-      <TopBar
-        // Game code shown in the "Room" chip
-        roomId={roomId}
-        // Current score
-        score={localScore}
-        // Shown as "+$300/s" under the score
-        incomePerSecond={incomePerSecond}
-        // Shown as the h:mm:ss clock
-        timeSeconds={secondsPassed}
-        // Online/Offline indicator
-        connected={connected}
-        // Number on the "Players" button
-        playerCount={players.length}
-        // Whether the Players button shows as pressed
-        rosterOpen={rosterOpen}
-        // Clicking Players flips the roster between open and collapsed
-        onToggleRoster={() => setRosterOpen((o) => !o)}
-      // Closes the TopBar element
-      />
-      <div className="gg-body">
-        <PlayerRoster
-          // Everyone in the room
-          players={players}
-          // Used to mark "You" and list you first
-          currentUsername={myName}
-          // Collapsed is the opposite of open
-          collapsed={!rosterOpen}
-          // The arrow button inside the roster also toggles it
-          onToggle={() => setRosterOpen((o) => !o)}
-          // Used to size each player's battery bar
-          batteryCapacity={resources.storageUnits}
-        // Closes the PlayerRoster element
-        />
-        <ControlDeck
-          frequency={sim.frequency}
-          rocof={sim.rocof}
-          battery={sim.battery}
-          batteryCapacity={resources.storageUnits}
-          batteryFlowKw={sim.batteryKw}
-          spilledKw={sim.burnKw}
-          dial={autoOn ? sim.command : manualDial}
-          autoOn={autoOn}
-          gains={gains}
-          onDialChange={setManualDial}
-          onGainsChange={setGains}
-          onToggleAuto={handleToggleAuto}
-        />
-        <OpsPanel
-          // Available funds shown in the shop
-          score={localScore}
-          // Owned counts shown in the shop and Overview
-          resources={resources}
-          // Income shown in the Overview tab
-          incomePerSecond={incomePerSecond}
-          // Called by the "Buy for $100" storage button
-          onBuyStorage={handleBuyStorage}
-          // Called by the wind turbine button
-          onBuyWind={handleBuyWind}
-          // Called by the hydro generator button
-          onBuyHydro={handleBuyHydro}
-          // Called by the "Add customer" button
-          onAddCustomer={handleAddCustomer}
-          // Live values for the Overview tab and chart history for Generation & load
-          sim={sim}
-          history={history}
-          // Market tab
-          contracts={contracts}
-          myName={myName}
-          serverOffsetMs={serverOffsetMs}
-          onOffer={handleOffer}
-          onAccept={handleAccept}
-          onCancel={handleCancel}
-          // Security tab
-          security={security}
-          tripped={tripped}
-          onBuySecurity={handleBuySecurity}
-          onStopAttack={handleStopAttack}
-          // Shop prices times this (2 during a "double costs" attack)
-          costFactor={costFactor}
-        />
-      </div>
-      {/* When the frequency leaves 58–62 Hz: the game-over screen with a Restart button. */}
-      {sim.tripped && (
-        <GameOver
-          reason={sim.tripped}
-          timeSeconds={secondsPassed}
-          score={localScore}
-          deliveredKwh={sim.deliveredKwh}
-          wastedKwh={sim.wastedKwh}
-          onRestart={handleRestart}
-        />
-      )}
-    </div>
+    <GridScreen
+      roomId={roomId}
+      connected={connected}
+      players={players}
+      myName={myName}
+      rosterOpen={rosterOpen}
+      onToggleRoster={() => setRosterOpen((o) => !o)}
+      opsTab={opsTab}
+      onOpsTabChange={setOpsTab}
+      score={localScore}
+      timeSeconds={secondsPassed}
+      resources={resources}
+      sim={sim}
+      history={history}
+      autoOn={autoOn}
+      gains={gains}
+      manualDial={manualDial}
+      onDialChange={setManualDial}
+      onGainsChange={setGains}
+      onToggleAuto={handleToggleAuto}
+      onBuyStorage={handleBuyStorage}
+      onBuyWind={handleBuyWind}
+      onBuyHydro={handleBuyHydro}
+      onAddCustomer={handleAddCustomer}
+      contracts={contracts}
+      serverOffsetMs={serverOffsetMs}
+      onOffer={handleOffer}
+      onAccept={handleAccept}
+      onCancel={handleCancel}
+      security={security}
+      onBuySecurity={handleBuySecurity}
+      onStopAttack={handleStopAttack}
+      costFactor={costFactor}
+      onRestart={handleRestart}
+    />
   );
 }

@@ -20,11 +20,17 @@
 // limit, no grid of their own, and they don't appear in the player list. They get "admin_state" with every
 // grid's security, and can send admin_attack / admin_clear. Players send security_buy / security_stop.
 // The rules for both live in security.ts
+//
+// "View grid": an admin sends admin_view { target } to watch a live mirror of one player's screen.
+// The server sends that player "mirror_start", their browser streams "mirror_frame"s (frontend mirror.ts),
+// and the server passes each frame on to the viewing admins only. admin_view { target: null } stops it,
+// and the player gets "mirror_stop" once nobody is viewing them
 // =============================================================================
 
 import type { Server } from 'socket.io';
 import bcrypt from 'bcryptjs';
 import { COOKIE_NAME, accountIsAdmin, verifyToken } from './auth';
+import { saveGameResult } from './leaderboard';
 import { allGames, cleanName, clearLobbyDirty, getGame, listGames, lobbyIsDirty, markLobbyDirty, maxPlayers, playersOf, sweepEmptyGames, type GameRoom, type PlayerState, } from './games';
 import { acceptOffer, cancelOffer, cancelOffersBy, endContractsFor, expireContracts, makeOffer, publicContracts } from './market';
 import {
@@ -195,6 +201,22 @@ export function attachGameSockets(io: Server) {
     let wrongPasswords = 0;
     // true while this connection is an admin watching gameId instead of playing in it
     let watching = false;
+    // Admins only: the lower-case name of the player whose screen this admin is viewing, or null
+    let viewingKey: string | null = null;
+
+    // Admins only: stop viewing whoever this admin was viewing. When nobody is left viewing that
+    // player, their browser is told to stop sending frames
+    const stopViewing = (game: GameRoom | undefined) => {
+      if (!viewingKey) return;
+      const set = game?.viewers.get(viewingKey);
+      set?.delete(socket.id);
+      if (game && set && set.size === 0) {
+        game.viewers.delete(viewingKey);
+        const target = [...game.members.values()].find((m) => m.state.username.toLowerCase() === viewingKey);
+        if (target) sendToPlayer(game, target.state.username, 'mirror_stop', {});
+      }
+      viewingKey = null;
+    };
 
     // Takes this connection out of its current game this is used for leave_game, disconnect, and before a new user joins
     const leave = () => {
@@ -205,6 +227,8 @@ export function attachGameSockets(io: Server) {
       socket.leave(gameId);
       // An admin only has to stop watching, they were never a player
       if (watching) {
+        // and stop viewing anyone's screen
+        stopViewing(game);
         socket.leave(adminRoom(gameId));
         game?.admins.delete(socket.id);
         watching = false;
@@ -372,6 +396,8 @@ export function attachGameSockets(io: Server) {
         socket.emit('security', playerView(recordFor(game.security, name)));
         // The admins' list has a new player in it
         game.securityDirty = true;
+        // An admin was already viewing this name (they refreshed or reconnected): start streaming again
+        if (game.viewers.get(name.toLowerCase())?.size) socket.emit('mirror_start', {});
         // Log it in the terminal
         console.log(`${name}${account ? '' : ' (guest)'} joined ${game.name} [${game.id}]`);
       // Something unexpected went wrong
@@ -428,9 +454,17 @@ export function attachGameSockets(io: Server) {
             game.securityDirty = true;
           }
         }
-        // The grid just failed: every running contract this player is in ends now, for both sides,
-        // and their unsold offers are withdrawn. No money moves back, the seller keeps the payment
+        // The grid just failed
         if (justTripped) {
+          // Leaderboards: this game is over. Saved only for signed-in players
+          // The browser sends its final score and time in this same update, and they were copied into s above,
+          // so s.score and s.timeSeconds are the final numbers
+          // We don't "await" it, the save happens in the background and the game carries on
+          if (member.account) {
+            void saveGameResult({ username: member.account, gameId: game.id, score: s.score, timeSeconds: s.timeSeconds });
+          }
+          // Every running contract this player is in ends now, for both sides, and their unsold offers
+          // are withdrawn. No money moves back, the seller keeps the payment
           const ended = endContractsFor(game.market, s.username);
           if (ended > 0) console.log(`${s.username}'s grid failed in ${game.name} [${game.id}], stopped ${ended} contract(s)`);
         }
@@ -615,6 +649,41 @@ export function attachGameSockets(io: Server) {
       reply({ ok: true });
     });
 
+    // Start viewing one player's screen, switch to another, or stop. payload = { target: name | null }
+    socket.on('admin_view', (payload: unknown, ack: unknown) => {
+      const reply = typeof ack === 'function' ? (ack as (r: unknown) => void) : () => {};
+      const game = watchedGame();
+      if (!game) return reply({ ok: false, error: 'Only an admin watching this game can do that.' });
+      // An admin views one screen at a time, so whatever they were viewing stops first
+      stopViewing(game);
+      const p = fields(payload);
+      // null = just stop
+      if (p.target === null || p.target === undefined) return reply({ ok: true });
+      const target = findMember(game, p.target);
+      if (!target) return reply({ ok: false, error: 'That player is no longer in the game.' });
+      const name = target.state.username;
+      viewingKey = name.toLowerCase();
+      const set = game.viewers.get(viewingKey) ?? new Set<string>();
+      set.add(socket.id);
+      game.viewers.set(viewingKey, set);
+      // Ask their browser to (re)start streaming. Its next frame is a keyframe with the full chart
+      // history, which the new viewer needs even if another admin was already viewing
+      sendToPlayer(game, name, 'mirror_start', {});
+      console.log(`[admin] ${socket.data.account} is viewing ${name}'s screen in ${game.name} [${game.id}]`);
+      reply({ ok: true });
+    });
+
+    // A player's browser sends one frame of its screen. Passed on to the admins viewing that player,
+    // and dropped if nobody is. The admins' browsers check the contents (frontend mirror.ts)
+    socket.on('mirror_frame', (frame: unknown) => {
+      const ctx = me();
+      if (!ctx || !frame || typeof frame !== 'object') return;
+      const name = ctx.member.state.username;
+      const viewers = ctx.game.viewers.get(name.toLowerCase());
+      if (!viewers || viewers.size === 0) return;
+      io.to([...viewers]).emit('mirror_frame', { name, frame });
+    });
+
     // The browser asked to leave the game
     socket.on('leave_game', leave);
     // The connection closed Socket.IO should fire this automatically
@@ -674,4 +743,4 @@ export function attachGameSockets(io: Server) {
 
   // Give server.ts a function that stops the loop it should call it during a clean shutdown
   return () => clearInterval(timer);
-}
+}

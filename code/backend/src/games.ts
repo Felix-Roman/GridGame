@@ -94,6 +94,10 @@ export interface GameRoom {
   security: Security;
   // A "something changed" flag for the admins' view, like dirty above
   securityDirty: boolean;
+  // "View grid" in the admin console: for each player name (lower case), the socket ids of the admins
+  // watching a live mirror of that player's screen. While a set isn't empty, that player's browser
+  // streams "mirror_frame"s, which gameSocket.ts passes on to these admins only
+  viewers: Map<string, Set<string>>;
 }
  
 // What the lobby list shows
@@ -329,6 +333,8 @@ gamesRouter.post('/', createLimiter, async (req, res) => {
     admins: new Set(),
     security: newSecurity(),
     securityDirty: false,
+    // Nobody is viewing anyone's screen yet
+    viewers: new Map(),
   };
 
   // Add it to the master list

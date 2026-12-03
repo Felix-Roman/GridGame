@@ -174,3 +174,98 @@
   .gg-admin-row { flex-wrap: wrap; }
   .gg-admin-stats { grid-template-columns: 1fr 1fr; }
 }
+
+/* ---- View grid: the live mirror of one player's screen (AdminConsole.tsx MirrorView) ---- */
+
+/* The bar across the top: Back, whose screen, status, room, connection, attack controls. */
+.gg-mirror-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--signal) 7%, var(--panel));
+}
+/* Name on top, status underneath. margin-right: auto pushes everything after it to the right. */
+.gg-mirror-title {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  margin-right: auto;
+}
+.gg-mirror-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--warn);
+}
+/* Green with a pulsing dot while frames keep arriving. */
+.gg-mirror-status.live {
+  color: var(--ok);
+}
+.gg-mirror-status i {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--ok);
+  animation: gg-mirror-pulse 1.6s ease-in-out infinite;
+}
+@keyframes gg-mirror-pulse {
+  50% { opacity: 0.35; }
+}
+/* No pulsing for people who asked their system for less motion. */
+@media (prefers-reduced-motion: reduce) {
+  .gg-mirror-status i { animation: none; }
+}
+.gg-mirror-note {
+  font-size: 13px;
+}
+/* Icons inside the bar's buttons. */
+.gg-mirror-bar .gg-btn svg {
+  width: 16px;
+  height: 16px;
+}
+/* Everything under the bar. */
+.gg-mirror-stage {
+  position: relative;
+  min-height: 0;
+  overflow: hidden;
+}
+/* The mirrored screen. The game's .gg-app and its Game Over card are position: fixed, which normally
+   means "fill the browser window". A transform on this box makes them fill THIS box instead. */
+.gg-mirror-screen {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  transform: translateZ(0);
+}
+/* "Waiting for Bob's screen..." sits in the middle. */
+.gg-mirror-screen > .gg-empty {
+  max-width: 560px;
+  margin: 60px auto 0;
+}
+/* The attack card floating at the top right of the mirror. */
+.gg-mirror-drawer {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  z-index: 5;
+  width: min(380px, calc(100% - 24px));
+  max-height: calc(100% - 24px);
+  overflow-y: auto;
+  border-radius: var(--radius-md);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.5);
+}
+/* Two classes, so it wins over .gg-shell's margin in game.css. */
+.gg-mirror-drawer .gg-admin-card {
+  margin: 0;
+  border: 1px solid var(--line);
+}
+/* The View grid button's icon in a console card. */
+.gg-admin-card .gg-form-foot .gg-btn svg {
+  width: 16px;
+  height: 16px;
+}

@@ -12,12 +12,14 @@
 // they open the security console instead of a grid (the game server checks the admin role itself)
 // =============================================================================
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from './AuthContext';
 import { connectSocket } from './socket';
 import { createGame, type GameSummary } from './api';
 import { getGuestName, setGuestName, rememberGamePassword } from './playerSession';
 import './Lobby.css';
+// For the Leaderboards link in the header (.lbd-nav). Without this it only gets styled after the Leaderboards page has been opened once
+import './Pages/LeaderBoard.css';
 
 function LockIcon() {
   return (
@@ -133,6 +135,8 @@ export default function Lobby() {
           <h1>Grid Game</h1>
         </div>
         <nav className="lb-auth">
+          {/* Link to the leaderboards page (styled in Pages/Leaderboards.css) */}
+          <Link className="lbd-nav" to="/Leaderboards">Leaderboards</Link>
           {account ? (
             <>
               <span className="lb-signed">
