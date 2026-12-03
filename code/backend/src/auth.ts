@@ -121,6 +121,18 @@ export function readUser(req: Request): TokenUser | null {
   return verifyToken(req.cookies?.[COOKIE_NAME]);
 }
 
+// Is this account an admin? The role is read from MongoDB every time instead of being put in the login
+// cookie, so "npm run make-admin -- <name> --remove" takes effect without waiting for the cookie to expire.
+// Any database problem counts as "not an admin", so an error can never hand out admin powers
+export async function accountIsAdmin(userId: string): Promise<boolean> {
+  try {
+    const u = await User.findById(userId).select('role').lean();
+    return u?.role === 'admin';
+  } catch {
+    return false;
+  }
+}
+
 // A Request that may also carry the logged-in user which is added by requireAuth below
 // "extends Request" = everything a normal Request has, plus "user"
 export interface AuthedRequest extends Request {
@@ -364,8 +376,8 @@ authRouter.post('/login', credentialLimiter, async (req, res) => {
   }
   // if the correct password uis given set the login cookie same as at the end of register
   res.cookie(COOKIE_NAME, sign(user.id, user.username), { ...cookieOptions(req), maxAge: SESSION_MS });
-  // send default status 200 "OK", then send back the username
-  res.json({ username: user.username });
+  // send default status 200 "OK", then send back the username and whether it's an admin (for the lobby's Watch buttons)
+  res.json({ username: user.username, isAdmin: user.role === 'admin' });
 });
 
 // POST /api/auth/logout 
@@ -381,9 +393,11 @@ authRouter.post('/logout', (req, res) => {
 
 // GET /api/auth/me 
 // The frontend calls this on page load to learn "am I logged in?"
-// Guests get { username: null }
-authRouter.get('/me', (req, res) => {
-  // readUser(req) are they user or null "?.username" gets the name only if there is a user
+// Guests get { username: null, isAdmin: false }
+// isAdmin only changes what the lobby shows. The game server checks the role again itself before it lets anyone watch or attack
+authRouter.get('/me', async (req, res) => {
+  // readUser(req) are they user or null
+  const user = readUser(req);
   // "?? null" turns "undefined" into null, so the reply is always { username: "name" } or { username: null }
-  res.json({ username: readUser(req)?.username ?? null });
+  res.json({ username: user?.username ?? null, isAdmin: user ? await accountIsAdmin(user.id) : false });
 });

@@ -70,6 +70,54 @@ export type OfferInput = {
   totalPrice: number;
 };
 
+// ---- Security tab (matches backend/src/security.ts) ----
+
+// What one 15 minute block of security coverage costs, and how long it lasts. MUST MATCH backend/src/security.ts
+export const SECURITY_PRICE = 5000;
+export const SECURITY_BLOCK_S = 15 * 60;
+
+// The attacks an admin can switch on against one grid. 0 / false = off
+export type Attacks = {
+  // Everything in the Assets shop costs twice as much
+  doubleCosts: boolean;
+  // This many kW added to the grid's load
+  extraLoadKw: number;
+  // This many kW taken off what the grid's hydro and wind put in
+  generationCutKw: number;
+};
+// The three kinds, as the admin console sends them
+export type AttackKind = 'doubleCosts' | 'extraLoad' | 'generationCut';
+// No attacks at all
+export const NO_ATTACKS: Attacks = { doubleCosts: false, extraLoadKw: 0, generationCutKw: 0 };
+// Is any attack switched on
+export const isAttacked = (a: Attacks) => a.doubleCosts || a.extraLoadKw > 0 || a.generationCutKw > 0;
+
+// A player's own security, as the server sends it in "security"
+export type SecurityView = {
+  // Server time (ms) when coverage runs out, 0 = never bought
+  coveredUntil: number;
+  // What's being done to this grid. The simulation always uses this; the Security tab only SHOWS it while covered
+  attacks: Attacks;
+};
+
+// One grid in the admin console, as the server sends it in "admin_state"
+export type AdminPlayer = {
+  name: string;
+  guest: boolean;
+  score: number;
+  frequency: number;
+  tripped: boolean;
+  coveredUntil: number;
+  attacks: Attacks;
+};
+
+// The Assets shop prices before any "double costs" attack. Game.tsx charges these, AssetsTab shows them
+export const ASSET_PRICES = {
+  storage: 100, // +100 kWh of battery
+  wind: 100, // one wind turbine
+  hydro: 1000, // one hydro generator
+};
+
 // What the player owns
 export interface ResourceState {
   // battery capacity
@@ -127,4 +175,4 @@ export function formatClock(totalSeconds: number) {
 // Turns a number into money text
 export function formatMoney(n: number) {
   return '$' + Math.floor(n).toLocaleString('en-US');
-}
+}

@@ -38,6 +38,9 @@
 //     P_load  = customers · 400 kW · (1 + 1%·minutes played) · L(t)/L(0)
 //     P_hydro = units · 45 kW · H(t)/H(0)
 //     P_wind  = turbines · 30 kW · clamp(v(t)/10 mph + gust, 0, 1)
+//   Security tab attacks (NOT in the LabVIEW slides; set by an admin, see backend/src/security.ts)
+//     P_load  += extra load                                    kW
+//     P_hydro, P_wind scaled by (G − cut)/G,  G = P_hydro + P_wind   so the plants put in "cut" kW less (never below 0)
 //
 // Every number in SIM is a tuning value for the whole program so change them here only when the program is off
 
@@ -307,6 +310,9 @@ export interface SimInputs {
   purchasedKw: number; // from active market contracts you bought
   soldKw: number; // from active market contracts you sold
   biasKw?: number; // LabVIEW Stux_bias: added to the controller output (for the future Security tab)
+  // Security tab attacks from an admin (not in the slides). Missing = 0
+  extraLoadKw?: number; // added to the load
+  generationCutKw?: number; // taken off what hydro + wind put in
 }
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
@@ -384,12 +390,22 @@ export function stepSim(s: SimState, inp: SimInputs, rand: () => number = Math.r
   s.gust = wander(s.gust, 0, SIM.WIND_GUST_TAU, SIM.WIND_GUST_STD, dt, rand);
   s.windMph = d.windMph;
   s.windKw = Math.max(0, resources.windUnits) * SIM.WIND_RATED_KW * clamp(windFraction(d.windMph) + s.gust, 0, 1);
+  // Generation-cut attack: both plants give up the same share, so together they put in "cut" kW less
+  const ownGen = s.hydroKw + s.windKw;
+  const cut = clamp(inp.generationCutKw ?? 0, 0, ownGen);
+  if (cut > 0) {
+    const keep = (ownGen - cut) / ownGen;
+    s.hydroKw *= keep;
+    s.windKw *= keep;
+  }
   // Customers you own at the start are connected already; new ones connect over CUSTOMER_RAMP_S
   if (s.step === 0) s.customersOnline = resources.customerUnits;
   const maxMove = dt / SIM.CUSTOMER_RAMP_S;
   s.customersOnline += clamp(resources.customerUnits - s.customersOnline, -maxMove, maxMove);
   const growth = 1 + SIM.LOAD_GROWTH_PER_MIN * (s.t / 60);
-  s.loadKw = s.customersOnline * SIM.CUSTOMER_KW * growth * (d.load / s.loadRef);
+  const customerLoadKw = s.customersOnline * SIM.CUSTOMER_KW * growth * (d.load / s.loadRef);
+  // Extra-load attack on top of the customers' demand
+  s.loadKw = customerLoadKw + Math.max(0, inp.extraLoadKw ?? 0);
   s.purchasedKw = Math.max(0, inp.purchasedKw);
   s.soldKw = Math.max(0, inp.soldKw);
 
@@ -421,7 +437,7 @@ export function stepSim(s: SimState, inp: SimInputs, rand: () => number = Math.r
   s.metric = m.metric;
 
   // Totals and the clock
-  s.deliveredKwh += s.loadKw * dt * KWH_PER_KW_SECOND;
+  s.deliveredKwh += customerLoadKw * dt * KWH_PER_KW_SECOND; // only what customers used, not the attack's extra load
   s.wastedKwh += s.burnKw * dt * KWH_PER_KW_SECOND;
   s.step += 1;
   s.t = s.step * dt;

@@ -32,6 +32,8 @@ export interface SignupError {
 interface AuthCtx {
   // username, or null if they are a guest or logged out
   username: string | null;
+  // true for admin accounts. Only changes what the lobby shows (Watch buttons); the game server checks again itself
+  isAdmin: boolean;
   // true until the first "who am I?" check finishes. Pages wait on this so they don't
   // wrongly treat you as logged out for a split second on page load
   loading: boolean;
@@ -79,6 +81,8 @@ async function post(path: string, body?: object) {
 export function AuthProvider({ children }: { children: ReactNode }) {
   // Who's logged in (null = nobody yet).
   const [username, setUsername] = useState<string | null>(null);
+  // Is that account an admin
+  const [isAdmin, setIsAdmin] = useState(false);
   // Starts true: we don't know yet until the server answers.
   const [loading, setLoading] = useState(true);
 
@@ -90,10 +94,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     fetch(`${API_URL}/api/auth/me`, { credentials: 'include' })
       // If the reply is OK, read its JSON; otherwise carry on with null
       .then((r) => (r.ok ? r.json() : null))
-      // The server answers { username: "michael" } or { username: null } (guest). "d?." handles d being null
-      .then((d) => setUsername(d?.username ?? null))
+      // The server answers { username: "michael", isAdmin: false } or { username: null } (guest). "d?." handles d being null
+      .then((d) => {
+        setUsername(d?.username ?? null);
+        setIsAdmin(d?.isAdmin === true);
+      })
       // Any failure (server down, bad reply): treat as logged out
-      .catch(() => setUsername(null))
+      .catch(() => {
+        setUsername(null);
+        setIsAdmin(false);
+      })
       // Whatever happened, the check is finished, so pages can stop waiting
       .finally(() => setLoading(false));
   }, []);
@@ -102,8 +112,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const login = async (u: string, p: string) => {
     // Send the username and password
     const { ok, data } = await post('login', { username: u, password: p });
-    // Success, remember the name
-    if (ok) setUsername(data.username);
+    // Success, remember the name and whether it's an admin
+    if (ok) {
+      setUsername(data.username);
+      setIsAdmin(data.isAdmin === true);
+    }
     // null for success otherwise the server's message, or a generic one
     return ok ? null : data.error ?? 'Login failed';
   };
@@ -118,6 +131,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const { ok, data } = await post('register/verify', { signupId, code });
     if (ok) {
       setUsername(data.username);
+      // New accounts are never admins
+      setIsAdmin(false);
       return null;
     }
     return { error: data.error ?? 'Could not check the code', restart: data.restart === true };
@@ -138,11 +153,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     await post('logout');
     // Everyone using useAuth() now sees you as a guest
     setUsername(null);
+    setIsAdmin(false);
   };
 
   // Share the state and the functions with everything inside, then draw the children
   return (
-    <Ctx.Provider value={{ username, loading, login, register, verifySignup, resendCode, logout }}>
+    <Ctx.Provider value={{ username, isAdmin, loading, login, register, verifySignup, resendCode, logout }}>
       {children}
     </Ctx.Provider>
   );

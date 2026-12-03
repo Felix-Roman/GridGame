@@ -18,6 +18,11 @@
 // Joining: the URL is /game/<gameId>. The page connects, asks the server to
 // join (sending your name + the remembered password), and shows JoinScreen
 // until the server says yes. Guests and logged-in players both work.
+//
+// Admins: if the server lets you in as an admin (an account with role "admin"), you watch instead of
+// playing. There is no grid; the page shows the security console (AdminConsole.tsx) with every grid
+// and the attack controls. Players get attacked through the "security" event and fight back from the
+// Security tab (SecurityTab.tsx).
 // =============================================================================
 
 // React hooks: useEffect runs side effects (timers, sockets), useState stores values that redraw the screen when they change, useRef holds a value without redrawing.
@@ -27,7 +32,9 @@ import { useParams, Navigate } from 'react-router-dom';
 // Socket is the TypeScript type for a connection object.
 import type { Socket } from 'socket.io-client';
 // "import type" pulls in only TypeScript types (no runtime code) that describe the shape of our data.
-import type { Contract, OfferInput, PidGains, PlayerData, ResourceState } from './types';
+import type { AdminPlayer, AttackKind, Contract, OfferInput, PidGains, PlayerData, ResourceState, SecurityView } from './types';
+// Shop prices and the "no attacks" value
+import { ASSET_PRICES, NO_ATTACKS } from './types';
 // The simulation and its tuning numbers.
 import { SIM } from './engine';
 import { useGridSim } from './useGridSim';
@@ -41,6 +48,8 @@ import PlayerRoster from './components/PlayerRoster';
 import ControlDeck from './components/ControlDeck';
 // The right-hand panel with the Overview / Generation & load / Security / Market / Assets tabs.
 import OpsPanel from './components/OpsPanel';
+// The admins' screen: every grid in the game and the attack controls.
+import AdminConsole from './components/AdminConsole';
 // The "Joining… / enter password / can't join" screen shown before you're in.
 import JoinScreen, { type JoinPhase } from './JoinScreen';
 // Who is logged in (null = guest).
@@ -80,7 +89,8 @@ type JoinError =
   | 'full'
   | 'too_many_tries'
   | 'busy';
-type JoinReply = { ok: true; name: string; gameName: string; isPublic: boolean } | { ok: false; error: JoinError };
+// admin: true means the server let you in as an admin watcher
+type JoinReply = { ok: true; name: string; gameName: string; isPublic: boolean; admin?: boolean } | { ok: false; error: JoinError };
 
 // What to tell the player for each answer.
 const JOIN_MESSAGES: Record<JoinError, string> = {
@@ -115,6 +125,14 @@ export default function Game() {
   // so our numbers, including "tripped", are sent again straight away. After a reconnect the server
   // starts a fresh record for us, and a failed grid's clock is stopped, so nothing else would resend it
   const [joinCount, setJoinCount] = useState(0);
+  // true when the server let us in as an admin: no grid of our own, the security console instead
+  const [watching, setWatching] = useState(false);
+  // The game's name, shown in the security console's header
+  const [gameName, setGameName] = useState('');
+  // Our security coverage and the attacks on our grid, as the server last sent them
+  const [security, setSecurity] = useState<SecurityView>({ coveredUntil: 0, attacks: NO_ATTACKS });
+  // Admins only: every grid in the game with its coverage and attacks
+  const [adminPlayers, setAdminPlayers] = useState<AdminPlayer[]>([]);
   // Lets the join screen's form re-run the join attempt
   const joinRef = useRef<() => void>(() => {});
   // Everyone in this room, as last broadcast by the server
@@ -144,13 +162,17 @@ export default function Game() {
     contracts.filter((c) => c.status === 'active' && c[role] === myName).reduce((sum, c) => sum + c.powerKw, 0);
   const purchasedKw = activeKw('buyer');
   const soldKw = activeKw('seller');
-  const { sim, history, reset: resetSim } = useGridSim(joined, {
+  // The simulation only runs for players. An admin watching has no grid
+  const { sim, history, reset: resetSim } = useGridSim(joined && !watching, {
     resources,
     autoOn,
     gains,
     manualDial,
     purchasedKw,
     soldKw,
+    // An admin's attacks. They work whether or not we have security coverage
+    extraLoadKw: security.attacks.extraLoadKw,
+    generationCutKw: security.attacks.generationCutKw,
   });
   const tripped = sim.tripped !== null;
 
@@ -186,6 +208,9 @@ export default function Game() {
             setJoinMessage(null);
             setPhase('joined');
             setJoinCount((n) => n + 1);
+            // Admin watcher or normal player, and the game's name for the console header
+            setWatching(res.admin === true);
+            setGameName(res.gameName);
             return;
           }
           if (res.error === 'busy'){
@@ -216,6 +241,18 @@ export default function Game() {
       setContracts(m.contracts);
       setServerOffsetMs(Date.now() - m.serverNow);
     });
+    // Our security coverage and the attacks on our grid. Sent when we join and whenever either changes
+    s.on('security', (v: SecurityView & { serverNow: number }) => {
+      setSecurity({ coveredUntil: v.coveredUntil, attacks: v.attacks });
+      setServerOffsetMs(Date.now() - v.serverNow);
+    });
+    // We bought security: take the money off
+    s.on('security_charge', (c: { amount: number }) => setLocalScore((prev) => prev - c.amount));
+    // Admins only: every grid's security, about 4 times a second while things change
+    s.on('admin_state', (a: { players: AdminPlayer[]; serverNow: number }) => {
+      setAdminPlayers(a.players);
+      setServerOffsetMs(Date.now() - a.serverNow);
+    });
     // A contract you're part of just started: the buyer pays, the seller gets paid
     s.on('market_trade', (t: { role: 'buyer' | 'seller'; amount: number }) => {
       setLocalScore((prev) => (t.role === 'buyer' ? prev - t.amount : prev + t.amount));
@@ -236,7 +273,7 @@ export default function Game() {
   // Game clock: every second, add 1 to the timer and $10 per customer to the score
   // Only runs while you're in the game and your grid is up
   useEffect(() => {
-    if (!joined || tripped) return;
+    if (!joined || tripped || watching) return;
     // setInterval calls this function every 1000 ms
     const timer = setInterval(() => {
       // Adds one second. The (sec) => form uses the latest value, avoiding stale numbers
@@ -248,14 +285,14 @@ export default function Game() {
     // Cleanup: stop the old timer before a new one starts (or when leaving the page)
     return () => clearInterval(timer);
   // Restart the timer when the customer count changes, so income uses the new count
-  }, [resources.customerUnits, joined, tripped]);
+  }, [resources.customerUnits, joined, tripped, watching]);
 
   // Once a second (and whenever the score changes), send our numbers to the server so other players see them.
   // It also sends the moment the grid trips (tripped is in the list below): the server then ends every
   // running contract we're in, for us and the other player, and the seller keeps what they were paid
   useEffect(() => {
     // Only send once we're in the game and connected ("?." safely skips when socket is null).
-    if (!joined || !socket?.connected) return;
+    if (!joined || watching || !socket?.connected) return;
     socket.emit('update_state', {
       score: localScore,
       timeSeconds: secondsPassed,
@@ -267,7 +304,7 @@ export default function Game() {
     });
   // sim is left out on purpose: it changes 10x a second, and the clock already triggers a send every second.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [localScore, secondsPassed, socket, joined, joinCount, tripped, gains, resources.storageUnits]);
+  }, [localScore, secondsPassed, socket, joined, watching, joinCount, tripped, gains, resources.storageUnits]);
 
   // If the URL had no room code, send the player back to the Home page. This is after all hooks on purpose.
   if (!roomId) return <Navigate to="/" replace />;
@@ -306,6 +343,8 @@ export default function Game() {
     setResources(START_RESOURCES);
     setSecondsPassed(0);
     setManualDial(0);
+    // A restarted grid starts with no attacks and no coverage. The server clears its copy too
+    setSecurity({ coveredUntil: 0, attacks: NO_ATTACKS });
   };
 
   // Market actions the server checks and records them, then tells everyone
@@ -323,6 +362,36 @@ export default function Game() {
     socket?.emit('market_cancel', { id });
   };
 
+  // Sends a request and turns the server's answer into null (it worked) or an error message to show
+  const ask = async (event: string, payload: unknown, fallback: string) => {
+    if (!socket?.connected) return 'Not connected to the server.';
+    const res = await request<{ ok: boolean; error?: string }>(socket, event, payload);
+    return res.ok ? null : res.error ?? fallback;
+  };
+  // Security tab: buy 15 more minutes, or switch the attack off (only works while covered)
+  const handleBuySecurity = () => ask('security_buy', {}, 'Could not buy security.');
+  const handleStopAttack = () => ask('security_stop', {}, 'Could not stop the attack.');
+  // Security console (admins): set one attack on one grid, or remove all of them
+  const handleAttack = (target: string, kind: AttackKind, value: boolean | number) =>
+    ask('admin_attack', { target, kind, value }, 'Could not change the attack.');
+  const handleClearAttacks = (target: string) => ask('admin_clear', { target }, 'Could not remove the attacks.');
+
+  // An admin watching gets the security console instead of a grid
+  if (watching) {
+    return (
+      <AdminConsole
+        roomId={roomId}
+        gameName={gameName}
+        adminName={myName}
+        connected={connected}
+        players={adminPlayers}
+        serverOffsetMs={serverOffsetMs}
+        onAttack={handleAttack}
+        onClear={handleClearAttacks}
+      />
+    );
+  }
+
   // Shared purchase helper: if the player can afford "cost", subtract it and apply "change" to their resources.
   const buy = (cost: number, change: (r: ResourceState) => ResourceState) => {
     // Only buy if the player has enough money.
@@ -333,12 +402,14 @@ export default function Game() {
       setResources(change);
     }
   };
+  // A "double costs" attack makes everything in the shop cost twice as much
+  const costFactor = security.attacks.doubleCosts ? 2 : 1;
   // Storage costs $100 and adds 100 battery capacity. "...r" copies all other resources unchanged.
-  const handleBuyStorage = () => buy(100, (r) => ({ ...r, storageUnits: r.storageUnits + 100 }));
+  const handleBuyStorage = () => buy(ASSET_PRICES.storage * costFactor, (r) => ({ ...r, storageUnits: r.storageUnits + 100 }));
   // A wind turbine costs $100 and adds 1 wind unit.
-  const handleBuyWind = () => buy(100, (r) => ({ ...r, windUnits: r.windUnits + 1 }));
+  const handleBuyWind = () => buy(ASSET_PRICES.wind * costFactor, (r) => ({ ...r, windUnits: r.windUnits + 1 }));
   // A hydro generator costs $1,000 and adds 1 hydro unit.
-  const handleBuyHydro = () => buy(1000, (r) => ({ ...r, hydroUnits: r.hydroUnits + 1 }));
+  const handleBuyHydro = () => buy(ASSET_PRICES.hydro * costFactor, (r) => ({ ...r, hydroUnits: r.hydroUnits + 1 }));
   // Customers are free, but only allowed when score > customers x 1000 (GridGame2017 rule).
   // A new customer's demand ramps in over 10 seconds (see engine.ts).
   const handleAddCustomer = () => {
@@ -428,6 +499,13 @@ export default function Game() {
           onOffer={handleOffer}
           onAccept={handleAccept}
           onCancel={handleCancel}
+          // Security tab
+          security={security}
+          tripped={tripped}
+          onBuySecurity={handleBuySecurity}
+          onStopAttack={handleStopAttack}
+          // Shop prices times this (2 during a "double costs" attack)
+          costFactor={costFactor}
         />
       </div>
       {/* When the frequency leaves 58–62 Hz: the game-over screen with a Restart button. */}

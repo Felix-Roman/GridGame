@@ -8,17 +8,18 @@
 // =============================================================================
 
 import { useState } from 'react';
-import type { Contract, OfferInput, ResourceState } from '../types';
+import type { Contract, OfferInput, ResourceState, SecurityView } from '../types';
 // Live simulation values and chart history
 import type { HistoryPoint, SimSnapshot } from '../useGridSim';
 // The icon component
 import Icon from './Icon';
 // The tab row, the panel wrapper, the empty-state block, and the tab definition type
-import Tabs, { EmptyState, TabPanel, type TabDef } from './Tabs';
+import Tabs, { TabPanel, type TabDef } from './Tabs';
 import OverviewTab from './tabs/OverviewTab';
 import GenLoadTab from './tabs/GenLoadTab';
 import MarketTab from './tabs/MarketTab';
 import AssetsTab from './tabs/AssetsTab';
+import SecurityTab from './tabs/SecurityTab';
 
 // The five allowed tab keys, Using a type means a typo like 'asset' is a compile error
 type TabKey = 'overview' | 'genload' | 'security' | 'market' | 'assets';
@@ -49,6 +50,13 @@ type Props = {
   onOffer: (o: OfferInput) => Promise<string | null>;
   onAccept: (id: string) => Promise<string | null>;
   onCancel: (id: string) => void;
+  // Security tab
+  security: SecurityView;
+  tripped: boolean;
+  onBuySecurity: () => Promise<string | null>;
+  onStopAttack: () => Promise<string | null>;
+  // 1 normally, 2 while a "double costs" attack is on. The shop shows prices times this
+  costFactor: number;
 };
 
 // The component. "props" keeps all inputs together so they can be passed along as props.score etc.
@@ -68,16 +76,16 @@ export default function OpsPanel(props: Props) {
         {active === 'overview' && <OverviewTab resources={props.resources} incomePerSecond={props.incomePerSecond} sim={props.sim} />}
         {/* Generation & load charts */}
         {active === 'genload' && <GenLoadTab history={props.history} />}
-        {/* Security has no file of its own yet, just a heading and an empty state */}
+        {/* Security: buy coverage, see attacks, stop them */}
         {active === 'security' && (
-          <>
-            {/* Tab heading. */}
-            <div className="gg-tabpanel-head"><h2>Security</h2></div>
-            {/* Placeholder message until the engine reports threats */}
-            <EmptyState icon={<Icon name="shield" />} title="No threats detected">
-              Grid vulnerability tracking and threat logs will appear here once the engine reports them.
-            </EmptyState>
-          </>
+          <SecurityTab
+            score={props.score}
+            security={props.security}
+            serverOffsetMs={props.serverOffsetMs}
+            tripped={props.tripped}
+            onBuy={props.onBuySecurity}
+            onStop={props.onStopAttack}
+          />
         )}
         {/* Market that shows contracts and demand response */}
         {active === 'market' && (
@@ -99,6 +107,8 @@ export default function OpsPanel(props: Props) {
             score={props.score}
             // Owned counts
             resources={props.resources}
+            // Prices are multiplied by this (2 during a "double costs" attack)
+            costFactor={props.costFactor}
             // Storage buy button
             onBuyStorage={props.onBuyStorage}
             // Wind buy button

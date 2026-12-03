@@ -8,7 +8,7 @@
 // =============================================================================
 
 import { useEffect, useRef, useState } from 'react';
-import { formatMoney, type ResourceState } from '../../types';
+import { ASSET_PRICES, formatMoney, type ResourceState } from '../../types';
 import Icon, { type IconName } from '../Icon';
 import Tabs, { EmptyState, TabPanel } from '../Tabs';
 import { AVERAGE_WIND_KW, SIM, inertiaOf, rocofFor } from '../../engine';
@@ -18,6 +18,8 @@ import { AVERAGE_WIND_KW, SIM, inertiaOf, rocofFor } from '../../engine';
 type Props = {
   score: number;
   resources: ResourceState;
+  // 1 normally, 2 while a "double costs" attack is on (Security tab)
+  costFactor: number;
   onBuyStorage: () => void;
   onBuyWind: () => void;
   onBuyHydro: () => void;
@@ -63,7 +65,12 @@ function Owned({ value, unit }: { value: number; unit: string }) {
 }
 
 // The Assets tab component.
-export default function AssetsTab({ score, resources, onBuyStorage, onBuyWind, onBuyHydro, onAddCustomer }: Props) {
+export default function AssetsTab({ score, resources, costFactor, onBuyStorage, onBuyWind, onBuyHydro, onAddCustomer }: Props) {
+  // Today's prices. Game.tsx charges exactly these, so the buttons always match what you pay
+  const storagePrice = ASSET_PRICES.storage * costFactor;
+  const windPrice = ASSET_PRICES.wind * costFactor;
+  const hydroPrice = ASSET_PRICES.hydro * costFactor;
+
   // Which sub view is showing, starts on Buy assets
   // useState<Sub> tells TypeScript sub can only be 'buy' or 'configure'
   const [sub, setSub] = useState<Sub>('buy');
@@ -91,23 +98,23 @@ export default function AssetsTab({ score, resources, onBuyStorage, onBuyWind, o
 
     // Battery storage: $100 for +100 kWh of capacity
     {
-      kind: 'storage', icon: 'battery', name: 'Battery storage', effect: '+100 kWh of storage for $100',
-      owned: resources.storageUnits, unit: 'kWh', action: 'Buy for $100', onClick: onBuyStorage,
-      enabled: score >= 100, reason: `Need ${formatMoney(100 - score)} more`,
+      kind: 'storage', icon: 'battery', name: 'Battery storage', effect: `+100 kWh of storage for ${formatMoney(storagePrice)}`,
+      owned: resources.storageUnits, unit: 'kWh', action: `Buy for ${formatMoney(storagePrice)}`, onClick: onBuyStorage,
+      enabled: score >= storagePrice, reason: `Need ${formatMoney(storagePrice - score)} more`,
     },
 
     // Wind turbine: $100 each
     {
       kind: 'wind', icon: 'wind', name: 'Wind turbine', effect: `About ${avgWindKw} kW on average (full ${SIM.WIND_RATED_KW} kW at ${SIM.WIND_RATED_MPH} mph). Cheap, but follows the Idaho Falls wind and adds no inertia`,
-      owned: resources.windUnits, unit: 'owned', action: 'Buy for $100', onClick: onBuyWind,
-      enabled: score >= 100, reason: `Need ${formatMoney(100 - score)} more`,
+      owned: resources.windUnits, unit: 'owned', action: `Buy for ${formatMoney(windPrice)}`, onClick: onBuyWind,
+      enabled: score >= windPrice, reason: `Need ${formatMoney(windPrice - score)} more`,
     },
 
     // Hydro generator: $1,000 each, and adds inertia
     {
       kind: 'hydro', icon: 'hydro', name: 'Hydro generator', effect: `About ${SIM.HYDRO_KW} kW (follows the river flow), and adds ${SIM.HYDRO_J} kg·m² of inertia`,
-      owned: resources.hydroUnits, unit: 'owned', action: 'Buy for $1,000', onClick: onBuyHydro,
-      enabled: score >= 1000, reason: `Need ${formatMoney(1000 - score)} more`,
+      owned: resources.hydroUnits, unit: 'owned', action: `Buy for ${formatMoney(hydroPrice)}`, onClick: onBuyHydro,
+      enabled: score >= hydroPrice, reason: `Need ${formatMoney(hydroPrice - score)} more`,
     },
 
     // Customer: free, but only once score passes customers x 1000
@@ -214,4 +221,4 @@ export default function AssetsTab({ score, resources, onBuyStorage, onBuyWind, o
       )}
     </>
   );
-}
+}
