@@ -5,3 +5,4 @@ obj/
 .vs/
 *.user
 /code/backend/EnviromentVariables/.env
+code/backend/.env

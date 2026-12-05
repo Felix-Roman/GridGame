@@ -38,7 +38,10 @@ import mongoose from 'mongoose';
 import { connectDB } from './db';
 import { authRouter } from './auth';
 import { gamesRouter } from './games';
+import { leaderboardRouter } from './leaderboard';
 import { attachGameSockets } from './gameSocket';
+// Checks the Gmail login used for sign-up codes
+import { checkMailer } from './mailer';
 
 // Creates the Express application so I can add middleware and routes to it
 const app = express();
@@ -91,6 +94,8 @@ app.get('/api/health', (_req, res) => {
 app.use('/api/auth', authRouter);
 // Everything starting with /api/games goes to games.ts's router
 app.use('/api/games', gamesRouter);
+// Everything starting with /api/leaderboard goes to leaderboard.ts's router
+app.use('/api/leaderboard', leaderboardRouter);
 // Any other /api/ path didn't match above, so it doesn't exist: reply 404 as JSON
 app.use('/api', (_req, res) => {
   // 404 is "Not Found", I think this is pretty common one but Ima comment it anyways
@@ -164,6 +169,8 @@ connectDB()
       console.log(`Grid Game server listening on http://localhost:${config.port}`);
       // A reminder when only the API is running
       if (!fs.existsSync(indexHtml)) console.log('(API only: website not built yet)');
+      // Log in to Gmail once to check GMAIL_USER / GMAIL_APP_PASSWORD. Only logs; never stops the server
+      void checkMailer();
     });
   })
   .catch((err) => {

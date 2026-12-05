@@ -35,8 +35,10 @@ export type PlayerData = {
 };
 
 // One power contract on the Market tab (matches Contract in backend/src/market.ts).
-// A contract is always in exactly one of these four states ("|" means "or"). Any other text is a compile error.
-export type ContractStatus = 'open' | 'active' | 'done' | 'cancelled';
+// A contract is always in exactly one of these five states ("|" means "or"). Any other text is a compile error.
+//   open = waiting for a buyer, active = running, done = ran its full time,
+//   ended = stopped early because the buyer's or seller's grid failed (no refund), cancelled = withdrawn before anyone bought it
+export type ContractStatus = 'open' | 'active' | 'done' | 'ended' | 'cancelled';
 // The contract itself, as the server sends it.
 export type Contract = {
   // Short random id; the Buy and Cancel buttons send it back to the server.
@@ -48,13 +50,78 @@ export type Contract = {
   // Power in kW, and how long it runs in real seconds.
   powerKw: number;
   durationS: number;
-  // Price per kWh, and the full price (worked out by the server).
-  pricePerKwh: number;
+  // The full price the seller asked for, and that price per kWh (worked out by the server, only for display).
   totalPrice: number;
+  pricePerKwh: number;
   // Where it is in its life.
   status: ContractStatus;
   endsAt: number | null; // server clock in miliseconds
+  // Why it ended early or was withdrawn by the server, like "Michael's grid failed". null otherwise
+  endedReason: string | null;
 };
+
+// What the "Offer a contract" form sends to the server (checked again in backend/src/market.ts makeOffer)
+export type OfferInput = {
+  // Power in kW, delivered every second the contract runs
+  powerKw: number;
+  // How long it runs, in real seconds (20 s to 15 min)
+  durationS: number;
+  // The full price in dollars ($0 to $1,000,000), paid all at once when someone buys it
+  totalPrice: number;
+};
+
+// ---- Security tab (matches backend/src/security.ts) ----
+
+// What one 15 minute block of security coverage costs, and how long it lasts. MUST MATCH backend/src/security.ts
+export const SECURITY_PRICE = 5000;
+export const SECURITY_BLOCK_S = 15 * 60;
+
+// The attacks an admin can switch on against one grid. 0 / false = off
+export type Attacks = {
+  // Everything in the Assets shop costs twice as much
+  doubleCosts: boolean;
+  // This many kW added to the grid's load
+  extraLoadKw: number;
+  // This many kW taken off what the grid's hydro and wind put in
+  generationCutKw: number;
+};
+// The three kinds, as the admin console sends them
+export type AttackKind = 'doubleCosts' | 'extraLoad' | 'generationCut';
+// No attacks at all
+export const NO_ATTACKS: Attacks = { doubleCosts: false, extraLoadKw: 0, generationCutKw: 0 };
+// Is any attack switched on
+export const isAttacked = (a: Attacks) => a.doubleCosts || a.extraLoadKw > 0 || a.generationCutKw > 0;
+
+// A player's own security, as the server sends it in "security"
+export type SecurityView = {
+  // Server time (ms) when coverage runs out, 0 = never bought
+  coveredUntil: number;
+  // What's being done to this grid. The simulation always uses this; the Security tab only SHOWS it while covered
+  attacks: Attacks;
+};
+
+// One grid in the admin console, as the server sends it in "admin_state"
+export type AdminPlayer = {
+  name: string;
+  guest: boolean;
+  score: number;
+  frequency: number;
+  tripped: boolean;
+  coveredUntil: number;
+  attacks: Attacks;
+};
+
+// The Assets shop prices before any "double costs" attack. Game.tsx charges these, AssetsTab shows them
+export const ASSET_PRICES = {
+  storage: 100, // +100 kWh of battery
+  wind: 100, // one wind turbine
+  hydro: 1000, // one hydro generator
+};
+
+// The five tabs of the Operations panel (OpsPanel.tsx), in display order.
+// Here instead of in OpsPanel.tsx so the admin's mirror (mirror.ts) can check a tab name it receives
+export const OPS_TAB_KEYS = ['overview', 'genload', 'security', 'market', 'assets'] as const;
+export type OpsTabKey = (typeof OPS_TAB_KEYS)[number];
 
 // What the player owns
 export interface ResourceState {
@@ -113,4 +180,4 @@ export function formatClock(totalSeconds: number) {
 // Turns a number into money text
 export function formatMoney(n: number) {
   return '$' + Math.floor(n).toLocaleString('en-US');
-}
+}

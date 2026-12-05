@@ -9,17 +9,28 @@
 // Buying, offering and cancelling call functions from Game.tsx (onAccept, onOffer, onCancel)
 // Those send socket messages to the server, where market.ts checks the rules and answers
 // The tab has three views (Buy power / Sell power / Demand response)
-// At the bottom of the file is a second small component, ActiveContracts, that draws the "Your contracts" table on both the Buy and Sell views
+// At the bottom of the file are two small components: ActiveContracts draws the "Your contracts" table
+// and ContractHistory draws the "Finished" list (including contracts that ended early because a grid failed)
 // =============================================================================
 
-import { useState, type FormEvent } from 'react';
+import { useState, type ChangeEvent, type FormEvent } from 'react';
 import Icon from '../Icon';
 import Tabs, { EmptyState, TabPanel } from '../Tabs';
-import { formatMoney, type Contract } from '../../types';
+import { formatMoney, type Contract, type OfferInput } from '../../types';
 import { contractEnergyKwh } from '../../engine';
 
 // The three views of the pill switch
 type Sub = 'buy' | 'sell' | 'demand';
+
+// The limits on an offer. MUST MATCH LIMITS in backend/src/market.ts (the server checks them again)
+const LIMITS = {
+  powerMinKw: 1,
+  powerMaxKw: 10_000,
+  durationMinS: 20,
+  durationMaxS: 15 * 60,
+  priceMin: 0,
+  priceMax: 1_000_000,
+};
 
 // The inputs handed down from Game.tsx through OpsPanel.tsx
 type Props = {
@@ -27,13 +38,30 @@ type Props = {
   myName: string;
   score: number;
   serverOffsetMs: number;
-  onOffer: (offer: { powerKw: number; durationS: number; pricePerKwh: number }) => Promise<string | null>;
+  onOffer: (offer: OfferInput) => Promise<string | null>;
   onAccept: (id: string) => Promise<string | null>;
   onCancel: (id: string) => void;
 };
 
 // Formats money with exactly 2 decimals
 const money2 = (n: number) => '$' + n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+// Formats a plain number with commas and at most 1 decimal, like 1,234.5
+const num1 = (n: number) => n.toLocaleString('en-US', { maximumFractionDigits: 1 });
+
+// Turns what was typed into a number. Commas, spaces and a leading $ are allowed ("$1,000" -> 1000)
+// An empty box gives NaN (not a number), so it fails the range checks below
+function readNumber(text: string) {
+  const cleaned = text.replace(/[\s,$]/g, '');
+  return cleaned === '' ? NaN : Number(cleaned);
+}
+
+// 45 -> "45 s", 90 -> "1 min 30 s", 900 -> "15 min"
+function formatDuration(s: number) {
+  if (s < 60) return `${s} s`;
+  const min = Math.floor(s / 60);
+  const sec = s % 60;
+  return sec === 0 ? `${min} min` : `${min} min ${sec} s`;
+}
 
 // Seconds left on an active contract
 // c = the contract, offset = the clock minus the server's clock
@@ -44,32 +72,58 @@ function secondsLeft(c: Contract, offset: number) {
   return Math.max(0, Math.ceil((c.endsAt + offset - Date.now()) / 1000));
 }
 
+// Checks the three typed values. Returns the first problem as text, or null when all three are fine
+// The browser doesn't check anything itself (the form has noValidate), so this is the only check before the server's
+function offerProblem(powerKw: number, durationS: number, totalPrice: number): string | null {
+  if (!(powerKw >= LIMITS.powerMinKw && powerKw <= LIMITS.powerMaxKw)) {
+    return `Power must be between ${num1(LIMITS.powerMinKw)} and ${num1(LIMITS.powerMaxKw)} kW.`;
+  }
+  if (!(durationS >= LIMITS.durationMinS && durationS <= LIMITS.durationMaxS)) {
+    return `Duration must be between ${LIMITS.durationMinS} seconds and ${LIMITS.durationMaxS / 60} minutes (${LIMITS.durationMaxS} s).`;
+  }
+  if (!(totalPrice >= LIMITS.priceMin && totalPrice <= LIMITS.priceMax)) {
+    return `Price must be between ${money2(LIMITS.priceMin)} and ${money2(LIMITS.priceMax)}.`;
+  }
+  return null;
+}
+
 // The tab, The props are pulled out into variables ("destructuring")
 export default function MarketTab({ contracts, myName, score, serverOffsetMs, onOffer, onAccept, onCancel }: Props) {
   // Which view is showing, Starts on Buy power.
   const [sub, setSub] = useState<Sub>('buy');
   // The three form fields are stored as TEXT, exactly as typed, so a half-typed value like "1." doesn't get mangled
-  const [price, setPrice] = useState('1.20');
-  const [duration, setDuration] = useState('60');
   const [power, setPower] = useState('100');
+  const [duration, setDuration] = useState('60');
+  const [price, setPrice] = useState('120');
   // The red error under the Sell form, or null for none
   const [formError, setFormError] = useState<string | null>(null);
   // true while an offer is being sent, so the button can't be double-clicked, please dont reintroduce this bug it's really annoying to find
   const [busy, setBusy] = useState(false);
   // The red error on the Buy view
   const [acceptError, setAcceptError] = useState<string | null>(null);
+  // Typing in any field saves the text and clears an old red error, since it may not be true any more
+  const edit = (set: (v: string) => void) => (e: ChangeEvent<HTMLInputElement>) => {
+    set(e.target.value);
+    setFormError(null);
+  };
 
   // Split the contract list three ways recalculated on every render, so always current
   const forSale = contracts.filter((c) => c.status === 'open' && c.seller !== myName);
   const mine = contracts.filter((c) => (c.seller === myName || c.buyer === myName) && (c.status === 'open' || c.status === 'active'));
-  const history = contracts.filter((c) => (c.seller === myName || c.buyer === myName) && c.status === 'done').slice(-5).reverse();
+  // Finished ones: ran their full time ("done") or stopped early because a grid failed ("ended"). Newest first, last 5
+  const history = contracts
+    .filter((c) => (c.seller === myName || c.buyer === myName) && (c.status === 'done' || c.status === 'ended'))
+    .slice(-5)
+    .reverse();
 
-  // Turn the typed text into numbers
-  const p = Number(power), d = Number(duration), pr = Number(price);
-  // The live preview under the form
-  const previewKwh = Number.isFinite(p * d) ? contractEnergyKwh(p, d) : 0;
-  // The total price of that energy
-  const previewTotal = previewKwh * (Number.isFinite(pr) ? pr : 0);
+  // Turn the typed text into numbers. Duration is whole seconds, the same rounding the server does
+  const p = readNumber(power);
+  const d = Math.round(readNumber(duration));
+  const pr = readNumber(price);
+  // null when all three numbers are fine
+  const problem = offerProblem(p, d, pr);
+  // The live preview under the form, only worked out when the numbers are fine
+  const previewKwh = problem ? 0 : contractEnergyKwh(p, d);
 
   // Runs when the Sell form is submitted
   const submitOffer = async (e: FormEvent) => {
@@ -77,14 +131,12 @@ export default function MarketTab({ contracts, myName, score, serverOffsetMs, on
     e.preventDefault();
     // Clear any old error
     setFormError(null);
-    // Check each number before bothering the server
-    if (!(p >= 1 && p <= 1000)) return setFormError('Power must be 1–1,000 kW.');
-    if (!(d >= 10 && d <= 600)) return setFormError('Duration must be 10–600 seconds.');
-    if (!(pr >= 0.01 && pr <= 100)) return setFormError('Price must be $0.01–$100 per kWh.');
+    // Check the numbers before bothering the server
+    if (problem) return setFormError(problem);
     // Disable the button while we wait
     setBusy(true);
     // Send the offer through Game.tsx to the server, and wait for its answer null = success or text = error
-    const err = await onOffer({ powerKw: p, durationS: d, pricePerKwh: pr });
+    const err = await onOffer({ powerKw: p, durationS: d, totalPrice: pr });
     // Re-enable the button
     setBusy(false);
     // If the server refused it, show why on success there's nothing to do: the new offer appears in "Your contracts" when the server's next market broadcast arrives
@@ -146,7 +198,7 @@ export default function MarketTab({ contracts, myName, score, serverOffsetMs, on
                 <tr>
                   <th scope="col">Seller</th><th scope="col">Power</th><th scope="col">Duration</th>
                   {/* The last column holds the buttons; its label is hidden visually (sr-only) but read by screen readers. */}
-                  <th scope="col">Price</th><th scope="col">Total</th><th scope="col"><span className="sr-only">Action</span></th>
+                  <th scope="col">Price</th><th scope="col">Per kWh</th><th scope="col"><span className="sr-only">Action</span></th>
                 </tr>
               </thead>
               <tbody>
@@ -161,13 +213,13 @@ export default function MarketTab({ contracts, myName, score, serverOffsetMs, on
                       {/* Who's selling */}
                       <td>{c.seller}</td>
                       {/* How much power */}
-                      <td>{c.powerKw} kW</td>
+                      <td>{num1(c.powerKw)} kW</td>
                       {/* For how long */}
-                      <td>{c.durationS} s</td>
-                      {/* Price per kWh */}
-                      <td>{money2(c.pricePerKwh)}/kWh</td>
-                      {/* The full price you'd pay */}
+                      <td>{formatDuration(c.durationS)}</td>
+                      {/* The full price you'd pay, all at once when you buy */}
                       <td>{money2(c.totalPrice)}</td>
+                      {/* The same price per kWh, to compare offers */}
+                      <td className="gg-muted">{money2(c.pricePerKwh)}</td>
                       <td>
                         {/* Disabled when you can't afford it, "() => accept(c.id)" makes a small function, so accept runs only on click with this row's id */}
                         <button type="button" className="gg-btn primary small" disabled={score < c.totalPrice} onClick={() => accept(c.id)}>
@@ -183,6 +235,8 @@ export default function MarketTab({ contracts, myName, score, serverOffsetMs, on
           </section>
           {/* Your own open offers and running contracts, under the table */}
           <ActiveContracts contracts={mine} myName={myName} offset={serverOffsetMs} onCancel={onCancel} />
+          {/* Finished and ended-early contracts, so a buyer can see why their power stopped */}
+          <ContractHistory contracts={history} myName={myName} />
         </TabPanel>
       )}
 
@@ -191,22 +245,29 @@ export default function MarketTab({ contracts, myName, score, serverOffsetMs, on
           {/* The "Offer a contract" box */}
           <section className="gg-shell" aria-labelledby="offer-title">
             <div className="gg-shell-head"><h3 id="offer-title">Offer a contract</h3></div>
-            <form onSubmit={submitOffer}>
+            {/* noValidate turns off the browser's own "please enter a valid value" checks; offerProblem() checks instead */}
+            <form onSubmit={submitOffer} noValidate>
               {/* The three fields side by side */}
               <div className="gg-form">
                 <div className="gg-field">
-                  <label htmlFor="offer-price">Price ($/kWh)</label>
-                  <input id="offer-price" className="gg-input" type="number" min={0.01} max={100} step={0.05} value={price} onChange={(e) => setPrice(e.target.value)} />
+                  {/* Power in kW. A kW is already "per second" (1 kW = 1 kJ every second), so this is how much flows every second it runs */}
+                  <label htmlFor="offer-pow">Power (kW)</label>
+                  {/* type="text" with inputMode="decimal": any number can be typed and phones show a number keypad,
+                      but there are no step rules or spinner arrows */}
+                  <input id="offer-pow" className="gg-input" type="text" inputMode="decimal" autoComplete="off" aria-describedby="offer-pow-hint" value={power} onChange={edit(setPower)} />
+                  <span id="offer-pow-hint" className="gg-muted">{num1(LIMITS.powerMinKw)} to {num1(LIMITS.powerMaxKw)} kW</span>
                 </div>
                 <div className="gg-field">
                   {/* Duration in real seconds */}
                   <label htmlFor="offer-dur">Duration (s)</label>
-                  <input id="offer-dur" className="gg-input" type="number" min={10} max={600} step={10} value={duration} onChange={(e) => setDuration(e.target.value)} />
+                  <input id="offer-dur" className="gg-input" type="text" inputMode="numeric" autoComplete="off" aria-describedby="offer-dur-hint" value={duration} onChange={edit(setDuration)} />
+                  <span id="offer-dur-hint" className="gg-muted">{LIMITS.durationMinS} s to {LIMITS.durationMaxS / 60} min ({LIMITS.durationMaxS} s)</span>
                 </div>
                 <div className="gg-field">
-                  {/* Power in kW */}
-                  <label htmlFor="offer-pow">Power (kW)</label>
-                  <input id="offer-pow" className="gg-input" type="number" min={1} max={1000} step={10} value={power} onChange={(e) => setPower(e.target.value)} />
+                  {/* The full price for the whole contract, paid all at once when someone buys it */}
+                  <label htmlFor="offer-price">Total price ($)</label>
+                  <input id="offer-price" className="gg-input" type="text" inputMode="decimal" autoComplete="off" aria-describedby="offer-price-hint" value={price} onChange={edit(setPrice)} />
+                  <span id="offer-price-hint" className="gg-muted">{money2(LIMITS.priceMin)} to {money2(LIMITS.priceMax)}</span>
                 </div>
               </div>
               {/* The red error, only when there is one */}
@@ -217,7 +278,9 @@ export default function MarketTab({ contracts, myName, score, serverOffsetMs, on
                 <button type="submit" className="gg-btn primary" disabled={busy}>Offer contract</button>
                 <span>
                   {/* Updates on every keystroke */}
-                  {Math.round(previewKwh).toLocaleString('en-US')} kWh for {money2(previewTotal)}. While it runs, {Number.isFinite(p) ? p : 0} kW is added to your load.
+                  {problem
+                    ? 'Enter a power, duration and price inside the limits shown above.'
+                    : `${num1(previewKwh)} kWh over ${formatDuration(d)} for ${money2(pr)} (${money2(pr / previewKwh)}/kWh). While it runs, ${num1(p)} kW is added to your load.`}
                 </span>
               </div>
             </form>
@@ -225,19 +288,7 @@ export default function MarketTab({ contracts, myName, score, serverOffsetMs, on
           {/* Your open offers and running contracts */}
           <ActiveContracts contracts={mine} myName={myName} offset={serverOffsetMs} onCancel={onCancel} />
           {/* Only if you have finished contracts */}
-          {history.length > 0 && (
-            <section className="gg-shell" aria-labelledby="done-title">
-              <div className="gg-shell-head"><h3 id="done-title">Finished</h3></div>
-              <ul className="gg-history">
-                {/* One line per finished contract */}
-                {history.map((c) => (
-                  <li key={c.id}>
-                    {c.seller === myName ? `Sold to ${c.buyer}` : `Bought from ${c.seller}`}: {c.powerKw} kW × {c.durationS} s for {money2(c.totalPrice)}
-                  </li>
-                ))}
-              </ul>
-            </section>
-          )}
+          <ContractHistory contracts={history} myName={myName} />
         </TabPanel>
       )}
 
@@ -277,7 +328,7 @@ function ActiveContracts({ contracts, myName, offset, onCancel }: { contracts: C
               return (
                 <tr key={c.id} className="gg-row">
                   <td>{selling ? (c.buyer ?? 'Anyone') : c.seller}</td>
-                  <td>{c.powerKw} kW</td>
+                  <td>{num1(c.powerKw)} kW</td>
                   {/* What it does to the users grid. */}
                   <td>{selling ? 'Adds to your load' : 'Adds to your generation'}</td>
                   <td>{money2(c.totalPrice)}</td>
@@ -294,6 +345,29 @@ function ActiveContracts({ contracts, myName, offset, onCancel }: { contracts: C
           )}
         </tbody>
       </table>
+    </section>
+  );
+}
+
+// The last few finished contracts. Ones that stopped early because a grid failed say so in red.
+// Nothing is refunded when that happens: the seller keeps the full price either way
+function ContractHistory({ contracts, myName }: { contracts: Contract[]; myName: string }) {
+  // Nothing finished yet: draw nothing
+  if (contracts.length === 0) return null;
+  return (
+    <section className="gg-shell" aria-labelledby="done-title">
+      <div className="gg-shell-head"><h3 id="done-title">Finished</h3></div>
+      <ul className="gg-history">
+        {/* One line per finished contract */}
+        {contracts.map((c) => (
+          <li key={c.id}>
+            {c.seller === myName ? `Sold to ${c.buyer}` : `Bought from ${c.seller}`}: {num1(c.powerKw)} kW × {formatDuration(c.durationS)} for {money2(c.totalPrice)}
+            {c.status === 'ended' && (
+              <span className="gg-tripped"> · ended early ({c.endedReason ?? 'a grid failed'}), no refund</span>
+            )}
+          </li>
+        ))}
+      </ul>
     </section>
   );
 }

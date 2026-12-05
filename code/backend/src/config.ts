@@ -126,4 +126,13 @@ export const config = {
     ? path.resolve(process.env.FRONTEND_DIST.trim())
     // otherwise go up two folders from this file (src -> backend -> code) and into frontend/dist
     : path.resolve(__dirname, '../../frontend/dist'),
+  // true when NODE_ENV=production (the AWS server). Things only OK on a dev PC check this
+  isProduction: process.env.NODE_ENV?.trim() === 'production',
+  // The Gmail account that sends sign-up codes, gridgameadmin@gmail.com (mailer.ts)
+  gmailUser: process.env.GMAIL_USER?.trim() || '',
+  // Its 16-character Google App Password, NOT the normal Gmail password.
+  // Google shows it as four groups of four letters; the spaces are removed here so it works either way
+  gmailAppPassword: (process.env.GMAIL_APP_PASSWORD ?? '').replace(/\s+/g, ''),
+  // Optional "From" line on the emails, e.g. GridGame <gridgameadmin@gmail.com>
+  mailFrom: process.env.MAIL_FROM?.trim() || '',
 };

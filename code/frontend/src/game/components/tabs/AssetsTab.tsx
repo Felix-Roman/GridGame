@@ -8,16 +8,18 @@
 // =============================================================================
 
 import { useEffect, useRef, useState } from 'react';
-import { formatMoney, type ResourceState } from '../../types';
+import { ASSET_PRICES, formatMoney, type ResourceState } from '../../types';
 import Icon, { type IconName } from '../Icon';
 import Tabs, { EmptyState, TabPanel } from '../Tabs';
-import { SIM, inertiaOf } from '../../engine';
+import { AVERAGE_WIND_KW, SIM, inertiaOf, rocofFor } from '../../engine';
 
 // The inputs this component accepts are passed down from Game.tsx through OpsPanel
 // () => void means a function that takes nothing and returns nothing
 type Props = {
   score: number;
   resources: ResourceState;
+  // 1 normally, 2 while a "double costs" attack is on (Security tab)
+  costFactor: number;
   onBuyStorage: () => void;
   onBuyWind: () => void;
   onBuyHydro: () => void;
@@ -63,7 +65,12 @@ function Owned({ value, unit }: { value: number; unit: string }) {
 }
 
 // The Assets tab component.
-export default function AssetsTab({ score, resources, onBuyStorage, onBuyWind, onBuyHydro, onAddCustomer }: Props) {
+export default function AssetsTab({ score, resources, costFactor, onBuyStorage, onBuyWind, onBuyHydro, onAddCustomer }: Props) {
+  // Today's prices. Game.tsx charges exactly these, so the buttons always match what you pay
+  const storagePrice = ASSET_PRICES.storage * costFactor;
+  const windPrice = ASSET_PRICES.wind * costFactor;
+  const hydroPrice = ASSET_PRICES.hydro * costFactor;
+
   // Which sub view is showing, starts on Buy assets
   // useState<Sub> tells TypeScript sub can only be 'buy' or 'configure'
   const [sub, setSub] = useState<Sub>('buy');
@@ -71,15 +78,15 @@ export default function AssetsTab({ score, resources, onBuyStorage, onBuyWind, o
   // Score needed before another customer can be added: customers x 1000.
   const customerThreshold = resources.customerUnits * 1000;
 
-  // Grid inertia
-  const inertiaKws = inertiaOf(resources);
+  // Grid inertia, the total moment of inertia J of the hydro units in kg·m²
+  const inertia = inertiaOf(resources);
 
   // How fast the needle moves for a 100 kW mismatch
   // This is the swing equation from engine.ts
-  const rocofPer100 = (SIM.F0 * 100) / (2 * inertiaKws);
+  const rocofPer100 = rocofFor(100, inertia);
 
   // A turbine's average output
-  const avgWindKw = Math.round(SIM.WIND_RATED_KW * SIM.WIND_MEAN);
+  const avgWindKw = Math.round(AVERAGE_WIND_KW);
 
   // the drawing code below is written once and loops over them.
   const items: {
@@ -91,28 +98,28 @@ export default function AssetsTab({ score, resources, onBuyStorage, onBuyWind, o
 
     // Battery storage: $100 for +100 kWh of capacity
     {
-      kind: 'storage', icon: 'battery', name: 'Battery storage', effect: '+100 kWh of storage for $100',
-      owned: resources.storageUnits, unit: 'kWh', action: 'Buy for $100', onClick: onBuyStorage,
-      enabled: score >= 100, reason: `Need ${formatMoney(100 - score)} more`,
+      kind: 'storage', icon: 'battery', name: 'Battery storage', effect: `+100 kWh of storage for ${formatMoney(storagePrice)}`,
+      owned: resources.storageUnits, unit: 'kWh', action: `Buy for ${formatMoney(storagePrice)}`, onClick: onBuyStorage,
+      enabled: score >= storagePrice, reason: `Need ${formatMoney(storagePrice - score)} more`,
     },
 
     // Wind turbine: $100 each
     {
-      kind: 'wind', icon: 'wind', name: 'Wind turbine', effect: `About ${avgWindKw} kW on average (up to ${SIM.WIND_RATED_KW} kW). Cheap, but rises and falls with the wind and adds no inertia`,
-      owned: resources.windUnits, unit: 'owned', action: 'Buy for $100', onClick: onBuyWind,
-      enabled: score >= 100, reason: `Need ${formatMoney(100 - score)} more`,
+      kind: 'wind', icon: 'wind', name: 'Wind turbine', effect: `About ${avgWindKw} kW on average (full ${SIM.WIND_RATED_KW} kW at ${SIM.WIND_RATED_MPH} mph). Cheap, but follows the Idaho Falls wind and adds no inertia`,
+      owned: resources.windUnits, unit: 'owned', action: `Buy for ${formatMoney(windPrice)}`, onClick: onBuyWind,
+      enabled: score >= windPrice, reason: `Need ${formatMoney(windPrice - score)} more`,
     },
 
     // Hydro generator: $1,000 each, and adds inertia
     {
-      kind: 'hydro', icon: 'hydro', name: 'Hydro generator', effect: `Steady ${SIM.HYDRO_KW} kW, and adds ${SIM.HYDRO_INERTIA_KWS} kW·s of inertia`,
-      owned: resources.hydroUnits, unit: 'owned', action: 'Buy for $1,000', onClick: onBuyHydro,
-      enabled: score >= 1000, reason: `Need ${formatMoney(1000 - score)} more`,
+      kind: 'hydro', icon: 'hydro', name: 'Hydro generator', effect: `About ${SIM.HYDRO_KW} kW (follows the river flow), and adds ${SIM.HYDRO_J} kg·m² of inertia`,
+      owned: resources.hydroUnits, unit: 'owned', action: `Buy for ${formatMoney(hydroPrice)}`, onClick: onBuyHydro,
+      enabled: score >= hydroPrice, reason: `Need ${formatMoney(hydroPrice - score)} more`,
     },
 
     // Customer: free, but only once score passes customers x 1000
     {
-      kind: 'customer', icon: 'customer', name: 'Customer', effect: `Free. Pays $${SIM.INCOME_PER_CUSTOMER}/s, but adds about ${SIM.CUSTOMER_BASE_KW} kW of demand that grows over time`,
+      kind: 'customer', icon: 'customer', name: 'Customer', effect: `Free. Pays $${SIM.INCOME_PER_CUSTOMER}/s, but adds about ${SIM.CUSTOMER_KW} kW of demand that follows the Idaho Falls load curve and grows over time`,
       owned: resources.customerUnits, unit: 'connected', action: 'Add customer', onClick: onAddCustomer,
       enabled: score > customerThreshold, reason: `Unlocks when your score passes ${formatMoney(customerThreshold)}`,
     },
@@ -192,12 +199,12 @@ export default function AssetsTab({ score, resources, onBuyStorage, onBuyWind, o
           {/* Grid inertia readout */}
           <div className="gg-inertia">
             {/* The value */}
-            <span className="val">{inertiaKws.toLocaleString('en-US')}<small> kW·s</small></span>
+            <span className="val">{inertia.toLocaleString('en-US', { maximumFractionDigits: 1 })}<small> kg·m²</small></span>
             {/* Title */}
             <h3>Grid inertia</h3>
             {/* Explanation of grid intertia */}
             <p>
-              Hydro generators and customers' motors are large spinning machines. More inertia slows down how fast
+              Hydro generators are the only large spinning machines on your grid. More inertia slows down how fast
               frequency changes when generation and load don't match: right now a 100 kW mismatch moves the
               frequency about {rocofPer100.toFixed(2)} Hz per second.
             </p>
@@ -214,4 +221,4 @@ export default function AssetsTab({ score, resources, onBuyStorage, onBuyWind, o
       )}
     </>
   );
-}
+}

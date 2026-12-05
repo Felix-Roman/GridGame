@@ -1,8 +1,9 @@
 // =============================================================================
 // useGridSim.ts
-// A React hook that runs the simulation (engine.ts) 10 times a second and hands
-// Game.tsx a fresh snapshot to draw. It also keeps a 3-minute history (one
-// point per second) for the Generation & load charts.
+// A React hook that runs the simulation (engine.ts) and hands Game.tsx a fresh
+// snapshot to draw 10 times a second. Each 100 ms frame runs 10 physics steps
+// of 10 ms (the control law runs inside stepSim on every 10th step). It also
+// keeps a 3-minute history (one point per second) for the Generation & load charts.
 // =============================================================================
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createSim, stepSim, SIM, type SimInputs, type SimState } from './engine';
@@ -24,10 +25,11 @@ export interface HistoryPoint {
 
 const HISTORY_POINTS = 180; // 3 minutes at 1 point per second
 const MAX_CATCH_UP_S = 2; // after the tab was in the background, simulate at most 2 s at once
+const FRAME_MS = 100; // how often the screen gets a new snapshot
 
 // A plain copy of the state for drawing as React needs a new object to redraw
-export type SimSnapshot = Omit<SimState, 'customerNoise' | 'customerAge'>;
-const snapshot = ({ customerNoise: _n, customerAge: _a, ...rest }: SimState): SimSnapshot => rest;
+export type SimSnapshot = SimState;
+const snapshot = (s: SimState): SimSnapshot => ({ ...s });
 
 export function useGridSim(running: boolean, inputs: SimInputs) {
   const simRef = useRef<SimState>(createSim());
@@ -52,9 +54,9 @@ export function useGridSim(running: boolean, inputs: SimInputs) {
       carry += Math.min(MAX_CATCH_UP_S, (now - last) / 1000);
       last = now;
       const s = simRef.current;
-      while (carry >= SIM.DT && !s.tripped) {
-        stepSim(s, inputsRef.current, SIM.DT);
-        carry -= SIM.DT;
+      while (carry >= SIM.PHYSICS_DT && !s.tripped) {
+        stepSim(s, inputsRef.current);
+        carry -= SIM.PHYSICS_DT;
         if (s.t >= nextSampleRef.current) {
           nextSampleRef.current += 1;
           historyRef.current.push({
@@ -75,7 +77,7 @@ export function useGridSim(running: boolean, inputs: SimInputs) {
         }
       }
       setSnap(snapshot(s));
-    }, SIM.DT * 1000);
+    }, FRAME_MS);
     return () => clearInterval(id);
   }, [running]);
 

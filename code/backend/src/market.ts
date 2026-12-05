@@ -1,24 +1,49 @@
 // =============================================================================
 // market.ts
 // Power contracts between players in one game. The server is the referee.
-// it keeps the list, makes sure an offer is only bought once, and tells the buyer and seller when money changes hands. 
+// it keeps the list, makes sure an offer is only bought once, and tells the buyer and seller when money changes hands.
 // Each player's own browser applies the power to their grid while the contract is active
 //
-// Pricing uses the same game clock as the frontend battery (engine.ts):
-// energy (kWh) = power (kW) * duration (s) * TIME_SCALE / 3600
+// The seller picks three things: the power (kW), how long (20 s to 15 min) and the total price ($0 to $1,000,000).
+// The buyer pays the whole price the moment they buy, and the seller gets it then.
+//
+// If either player's grid fails (trips) while a contract is running, the contract ends early:
+// the power stops for both of them, and NO money moves back. The seller keeps the payment
+// whether they were the one who failed or the buyer was.
+//
+// Energy uses the same /60 as the frontend battery (engine.ts, from the LabVIEW battery calc):
+// energy (kWh) = power (kW) * duration (s) * TIME_SCALE / 3600 = power * duration / 60
 // =============================================================================
 import crypto from 'crypto';
 
-// How many game seconds pass per real second, used in the price formula
-// MUST MATCH SIM.TIME_SCALE in frontend/src/game/engine.ts
-export const TIME_SCALE = 90;
+// How many game seconds pass per real second, used in the energy formula
+// MUST MATCH GAME_SECONDS_PER_SECOND in frontend/src/game/engine.ts (3600 / SIM.BATTERY_DIVISOR = 60)
+export const TIME_SCALE = 60;
 // Each player can have at most 5 unsold offers at once
 const MAX_OPEN_PER_SELLER = 5;
 // The list is trimmed to about 40 contracts by removing old finished ones, so it can't grow forever
 const MAX_KEPT = 40;
 
-// The four possible states
-export type ContractStatus = 'open' | 'active' | 'done' | 'cancelled';
+// The limits on an offer. MUST MATCH the LIMITS in frontend/src/game/components/tabs/MarketTab.tsx
+export const LIMITS = {
+  // Power in kW. Decimals are fine; it is rounded to 0.1 kW
+  powerMinKw: 1,
+  powerMaxKw: 10_000,
+  // Duration in real seconds: 20 s to 15 minutes. Rounded to whole seconds
+  durationMinS: 20,
+  durationMaxS: 15 * 60,
+  // The total price for the whole contract in dollars. Rounded to cents
+  priceMin: 0,
+  priceMax: 1_000_000,
+};
+
+// The five possible states
+//   open      waiting for a buyer
+//   active    bought and running
+//   done      ran for its full time
+//   ended     stopped early because the buyer's or seller's grid failed (no refund)
+//   cancelled withdrawn before anyone bought it
+export type ContractStatus = 'open' | 'active' | 'done' | 'ended' | 'cancelled';
 
 // One contract
 export interface Contract {
@@ -32,16 +57,18 @@ export interface Contract {
   powerKw: number;
   // How long it runs in real seconds
   durationS: number;
-  // The asking price per kWh of energy
-  pricePerKwh: number;
-  // The full price worked out when the offer is made
+  // The full price the seller asked for, paid all at once when someone buys it
   totalPrice: number;
+  // totalPrice divided by the energy, only so the Market tab can show $/kWh
+  pricePerKwh: number;
   // what state it is currently in
   status: ContractStatus;
   // When it was created
   createdAt: number;
-  // When an active contract ends
+  // When an active contract ends (or ended, for "ended" ones)
   endsAt: number | null;
+  // Why it ended early or was cancelled by the server, like "Michael's grid failed". null otherwise
+  endedReason: string | null;
 }
 
 // One game's market contracts and a "changed" flag
@@ -62,16 +89,21 @@ export type MarketResult = { ok: true; contract: Contract } | { ok: false; error
 
 // Rounds to 2 decimal places for money
 const round2 = (n: number) => Math.round(n * 100) / 100;
+// Rounds to 1 decimal place for power
+const round1 = (n: number) => Math.round(n * 10) / 10;
 
 // Is v a real number between min and max rejects text, NaN and Infinity
 const isNum = (v: unknown, min: number, max: number): v is number =>
   typeof v === 'number' && Number.isFinite(v) && v >= min && v <= max;
 
+// "1,000,000" style numbers for the error messages
+const fmt = (n: number) => n.toLocaleString('en-US');
+
 // Keeps the list from growing forever check the MAX_KEPT contracts
-// the OLDEST finished or cancelled ones are removed, Open and active ones are never removed
+// the OLDEST finished, ended or cancelled ones are removed, Open and active ones are never removed
 function prune(m: Market) {
-  // All finished or cancelled contracts oldest first
-  const finished = m.contracts.filter((c) => c.status === 'done' || c.status === 'cancelled');
+  // All finished, ended or cancelled contracts oldest first
+  const finished = m.contracts.filter((c) => c.status === 'done' || c.status === 'ended' || c.status === 'cancelled');
   // Under the limit or nothing that can be removed then do nothing
   if (m.contracts.length <= MAX_KEPT || finished.length === 0) return;
   // figure out how many are over the limit take that many of the oldest finished ones off
@@ -80,25 +112,31 @@ function prune(m: Market) {
   m.contracts = m.contracts.filter((c) => !drop.has(c.id));
 }
 
-// A player offers power for sale.
+// A player offers power for sale. body = { powerKw, durationS, totalPrice } from the Market tab
 export function makeOffer(m: Market, seller: string, body: unknown): MarketResult {
   // Make sure body is an object or use an empty one so reading its fields can't crash
   const b = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
-  // Check each number is real and within its range the same limits appear in MarketTab.tsx
+  // Check each number is real and within its range. The same limits are checked in MarketTab.tsx,
   // but the browser's checks can be skipped by a cheater or hacker, so the server checks again
-  if (!isNum(b.powerKw, 1, 1000)) return { ok: false, error: 'Power must be 1–1,000 kW.' };
-  if (!isNum(b.durationS, 10, 600)) return { ok: false, error: 'Duration must be 10–600 seconds.' };
-  if (!isNum(b.pricePerKwh, 0.01, 100)) return { ok: false, error: 'Price must be $0.01–$100 per kWh.' };
+  if (!isNum(b.powerKw, LIMITS.powerMinKw, LIMITS.powerMaxKw)) {
+    return { ok: false, error: `Power must be ${fmt(LIMITS.powerMinKw)}–${fmt(LIMITS.powerMaxKw)} kW.` };
+  }
+  if (!isNum(b.durationS, LIMITS.durationMinS, LIMITS.durationMaxS)) {
+    return { ok: false, error: `Duration must be ${LIMITS.durationMinS} s to ${LIMITS.durationMaxS / 60} min.` };
+  }
+  if (!isNum(b.totalPrice, LIMITS.priceMin, LIMITS.priceMax)) {
+    return { ok: false, error: `Price must be $${fmt(LIMITS.priceMin)}–$${fmt(LIMITS.priceMax)}.` };
+  }
   // Count this seller's offers that are still open
   const open = m.contracts.filter((c) => c.seller === seller && c.status === 'open').length;
   // Already 5 or whatever max it is? Refuse em the dirty spammer
   if (open >= MAX_OPEN_PER_SELLER) return { ok: false, error: `You can have at most ${MAX_OPEN_PER_SELLER} open offers.` };
 
   // Tidy the numbers up to look pretty
-  const powerKw = Math.round(b.powerKw);
+  const powerKw = round1(b.powerKw);
   const durationS = Math.round(b.durationS);
-  const pricePerKwh = round2(b.pricePerKwh);
-  // The energy this contract delivers, in kWh
+  const totalPrice = round2(b.totalPrice);
+  // The energy this contract delivers, in kWh (always more than 0 with the limits above)
   const energyKwh = (powerKw * durationS * TIME_SCALE) / 3600;
   // Build the new contract
   const contract: Contract = {
@@ -111,15 +149,16 @@ export function makeOffer(m: Market, seller: string, body: unknown): MarketResul
     // The tidied numbers
     powerKw,
     durationS,
-    pricePerKwh,
     // The full price, fixed now so it can't change after someone sees it
-    totalPrice: round2(energyKwh * pricePerKwh),
+    totalPrice,
+    pricePerKwh: round2(totalPrice / energyKwh),
     // Waiting for a buyer
     status: 'open',
     // timestamp
     createdAt: Date.now(),
     // Not running yet
     endsAt: null,
+    endedReason: null,
   };
 
   // Add it to the end of the list
@@ -144,6 +183,7 @@ export function acceptOffer(m: Market, buyer: string, id: unknown, buyerScore: n
   if (!sellerPresent) {
     // Move it to cancelled
     c.status = 'cancelled';
+    c.endedReason = 'The seller left the game';
     // broadcast the change
     m.dirty = true;
     // tell the buyer why.
@@ -186,10 +226,35 @@ export function cancelOffersBy(m: Market, seller: string) {
     if (c.seller === seller && c.status === 'open') {
       // Withdraw it
       c.status = 'cancelled';
+      c.endedReason = 'The seller left the game';
       // Broadcast the change
       m.dirty = true;
     }
   }
+}
+
+// A player's grid failed. gameSocket.ts calls this the moment their "tripped" flag turns on.
+// Every RUNNING contract they are in (as buyer or seller) ends now, and the power stops for both
+// players on the next broadcast. No money moves: the seller was paid when it was bought and keeps it.
+// Their OPEN offers are withdrawn too, since a failed grid can't supply anyone.
+// Returns how many contracts it changed
+export function endContractsFor(m: Market, player: string, now = Date.now()): number {
+  let changed = 0;
+  for (const c of m.contracts) {
+    if (c.status === 'active' && (c.seller === player || c.buyer === player)) {
+      c.status = 'ended';
+      // Record when it really stopped, so the Market tab doesn't show time left
+      c.endsAt = now;
+      c.endedReason = `${player}'s grid failed`;
+      changed++;
+    } else if (c.status === 'open' && c.seller === player) {
+      c.status = 'cancelled';
+      c.endedReason = `${player}'s grid failed`;
+      changed++;
+    }
+  }
+  if (changed > 0) m.dirty = true;
+  return changed;
 }
 
 // Marks running contracts whose time is up as done, Call regularly

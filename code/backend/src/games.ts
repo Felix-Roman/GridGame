@@ -29,6 +29,7 @@ import { config } from './config';
 import { readUser } from './auth';
 // Each game gets its own power market from market.ts "type Market" imports just the TypeScript shape.
 import { newMarket, type Market } from './market';
+import { newSecurity, type Security } from './security';
  
 // What every user sees about each player this should matche frontend/src/game/types.ts
 // This is what goes out in the "room_players" broadcast to everyone in the game
@@ -86,6 +87,17 @@ export interface GameRoom {
   emptySince: number | null;
   // This game's power contracts
   market: Market;
+  // Socket ids of admins watching this game. They are NOT members: they don't show in the player
+  // list or the lobby, don't count towards the player limit, and don't keep an empty game open
+  admins: Set<string>;
+  // Each player's security coverage and the attacks on their grid, by name (security.ts)
+  security: Security;
+  // A "something changed" flag for the admins' view, like dirty above
+  securityDirty: boolean;
+  // "View grid" in the admin console: for each player name (lower case), the socket ids of the admins
+  // watching a live mirror of that player's screen. While a set isn't empty, that player's browser
+  // streams "mirror_frame"s, which gameSocket.ts passes on to these admins only
+  viewers: Map<string, Set<string>>;
 }
  
 // What the lobby list shows
@@ -317,6 +329,12 @@ gamesRouter.post('/', createLimiter, async (req, res) => {
     emptySince: Date.now(),
     // An empty power market
     market: newMarket(),
+    // No admins watching and no security records yet
+    admins: new Set(),
+    security: newSecurity(),
+    securityDirty: false,
+    // Nobody is viewing anyone's screen yet
+    viewers: new Map(),
   };
 
   // Add it to the master list

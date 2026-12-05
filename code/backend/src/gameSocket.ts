@@ -13,15 +13,36 @@
 // socket.on('name', handler) which runs the handler when that event arrives
 //
 // this file figures out what each new connection is, either a guest or an account
-// it handles every event a browser can send those being join, update, market, and leave
+// it handles every event a browser can send those being join, update, market, security and leave
 // and it runs a timer 4 times a second that sends batched updates to everyone
+//
+// Admins (accounts with role "admin", see makeAdmin.ts) join any game as WATCHERS: no password, no player
+// limit, no grid of their own, and they don't appear in the player list. They get "admin_state" with every
+// grid's security, and can send admin_attack / admin_clear. Players send security_buy / security_stop.
+// The rules for both live in security.ts
+//
+// "View grid": an admin sends admin_view { target } to watch a live mirror of one player's screen.
+// The server sends that player "mirror_start", their browser streams "mirror_frame"s (frontend mirror.ts),
+// and the server passes each frame on to the viewing admins only. admin_view { target: null } stops it,
+// and the player gets "mirror_stop" once nobody is viewing them
 // =============================================================================
 
 import type { Server } from 'socket.io';
 import bcrypt from 'bcryptjs';
-import { COOKIE_NAME, verifyToken } from './auth';
+import { COOKIE_NAME, accountIsAdmin, verifyToken } from './auth';
+import { saveGameResult } from './leaderboard';
 import { allGames, cleanName, clearLobbyDirty, getGame, listGames, lobbyIsDirty, markLobbyDirty, maxPlayers, playersOf, sweepEmptyGames, type GameRoom, type PlayerState, } from './games';
-import { acceptOffer, cancelOffer, cancelOffersBy, expireContracts, makeOffer, publicContracts } from './market';
+import { acceptOffer, cancelOffer, cancelOffersBy, endContractsFor, expireContracts, makeOffer, publicContracts } from './market';
+import {
+  SECURITY_PRICE,
+  addCoverage,
+  clearAttacks,
+  isCovered,
+  noAttacks,
+  playerView,
+  recordFor,
+  setAttack,
+} from './security';
 
 // The name of the Socket.IO room for everyone looking at the Home/Account page
 const LOBBY_ROOM = 'lobby:list';
@@ -54,7 +75,8 @@ type JoinError =
   | 'busy';
 // The answer to a join: either success (with the accepted name and game info) or failure (with a reason).
 // TypeScript knows that when ok is true there's a name, and when ok is false there's an error.
-type JoinReply = { ok: true; name: string; gameName: string; isPublic: boolean } | { ok: false; error: JoinError };
+// admin: true means you are watching as an admin instead of playing
+type JoinReply = { ok: true; name: string; gameName: string; isPublic: boolean; admin?: boolean } | { ok: false; error: JoinError };
 
 // The browser sends all its cookies as one line of text "theme=dark; token=eyJhbGci..."
 // This finds the one we have made and returns its value, or undefined
@@ -119,16 +141,52 @@ function newPlayerState(id: string, username: string, guest: boolean): PlayerSta
 // serverNow lets each browser work out how far its own clock differs from the server's
 const marketPayload = (game: GameRoom) => ({ contracts: publicContracts(game.market), serverNow: Date.now() });
 
+// The Socket.IO room only the admins watching a game are in
+const adminRoom = (gameId: string) => `admin:${gameId}`;
+
+// What admins receive: every player in the game with their security coverage and the attacks on them
+const adminPayload = (game: GameRoom) => ({
+  serverNow: Date.now(),
+  players: playersOf(game).map((p) => {
+    // .get, not recordFor, so just looking doesn't create records
+    const r = game.security.get(p.username.toLowerCase());
+    return {
+      name: p.username,
+      guest: p.guest,
+      score: p.score,
+      frequency: p.frequency,
+      tripped: p.tripped,
+      coveredUntil: r?.coveredUntil ?? 0,
+      attacks: r ? { ...r.attacks } : noAttacks(),
+    };
+  }),
+});
+
+// Reads an object field safely: anything that isn't an object counts as {}
+const fields = (payload: unknown) => (payload && typeof payload === 'object' ? payload : {}) as Record<string, unknown>;
+
 // server.ts calls this once, passing in the Socket.IO server, everything below is set up inside it
 export function attachGameSockets(io: Server) {
+  // Sends an event to a player by name (all of their connections)
+  const sendToPlayer = (game: GameRoom, name: string, event: string, data: unknown) => {
+    // Check every player in the game
+    for (const [sid, m] of game.members) {
+      // if the name matches find that connection and send the event
+      if (m.state.username === name) io.sockets.sockets.get(sid)?.emit(event, data);
+    }
+  };
+
   // io.use() is Socket.IO, it runs once for each new connection, before any events
   // Runs once per connection, no cookie just means "guest"
-  io.use((socket, next) => {
+  // "async" because checking for an admin asks MongoDB, Socket.IO waits for next()
+  io.use(async (socket, next) => {
     // The browser sends its cookies when it opens the connection socket.handshake.headers.cookie
     // Find our cookie and check it, exactly like auth.ts does for web requests cause Im lazy and it works and I also think it might be the standard but im unsure
     const user = verifyToken(readCookie(socket.handshake.headers.cookie, COOKIE_NAME));
     // socket.data is a place to store our own info on this connection
     socket.data.account = user?.username ?? null;
+    // Admin or not is read from the database, never from anything the browser sends. Guests are never admins
+    socket.data.isAdmin = user ? await accountIsAdmin(user.id) : false;
     // Let the connection through
     next();
   });
@@ -141,6 +199,24 @@ export function attachGameSockets(io: Server) {
     let joining = false;
     // How many wrong game passwords this connection has tried
     let wrongPasswords = 0;
+    // true while this connection is an admin watching gameId instead of playing in it
+    let watching = false;
+    // Admins only: the lower-case name of the player whose screen this admin is viewing, or null
+    let viewingKey: string | null = null;
+
+    // Admins only: stop viewing whoever this admin was viewing. When nobody is left viewing that
+    // player, their browser is told to stop sending frames
+    const stopViewing = (game: GameRoom | undefined) => {
+      if (!viewingKey) return;
+      const set = game?.viewers.get(viewingKey);
+      set?.delete(socket.id);
+      if (game && set && set.size === 0) {
+        game.viewers.delete(viewingKey);
+        const target = [...game.members.values()].find((m) => m.state.username.toLowerCase() === viewingKey);
+        if (target) sendToPlayer(game, target.state.username, 'mirror_stop', {});
+      }
+      viewingKey = null;
+    };
 
     // Takes this connection out of its current game this is used for leave_game, disconnect, and before a new user joins
     const leave = () => {
@@ -149,6 +225,16 @@ export function attachGameSockets(io: Server) {
       const game = getGame(gameId);
       // Leave the Socket.IO room so this tab stops receiving that games broadcasts
       socket.leave(gameId);
+      // An admin only has to stop watching, they were never a player
+      if (watching) {
+        // and stop viewing anyone's screen
+        stopViewing(game);
+        socket.leave(adminRoom(gameId));
+        game?.admins.delete(socket.id);
+        watching = false;
+        gameId = null;
+        return;
+      }
       // tell the system to remember we're in no game now
       gameId = null;
       // Find this connection's player entry
@@ -215,6 +301,23 @@ export function attachGameSockets(io: Server) {
         if (!name) return reply({ ok: false, error: 'bad_name' });
         // The tab's random id
         const playerKey = typeof p.playerKey === 'string' ? p.playerKey.slice(0, 64) : '';
+
+        // Admins watch instead of playing: no password, no player limit, not added to the player list
+        if (socket.data.isAdmin === true && account) {
+          game.admins.add(socket.id);
+          gameId = game.id;
+          watching = true;
+          // The game room for the player list and market, plus the admins-only room
+          socket.join(game.id);
+          socket.join(adminRoom(game.id));
+          reply({ ok: true, name: account, gameName: game.name, isPublic: game.passwordHash === null, admin: true });
+          // Send everything right away instead of waiting for the next tick
+          socket.emit('room_players', playersOf(game));
+          socket.emit('market', marketPayload(game));
+          socket.emit('admin_state', adminPayload(game));
+          console.log(`[admin] ${account} is watching ${game.name} [${game.id}]`);
+          return;
+        }
 
         // Password check only for password games
         if (game.passwordHash) {
@@ -289,6 +392,12 @@ export function attachGameSockets(io: Server) {
         game.dirty = false;
         // Send the new player the current market
         socket.emit('market', marketPayload(game));
+        // Their own security coverage and any attacks, kept by name so a page refresh doesn't clear them
+        socket.emit('security', playerView(recordFor(game.security, name)));
+        // The admins' list has a new player in it
+        game.securityDirty = true;
+        // An admin was already viewing this name (they refreshed or reconnected): start streaming again
+        if (game.viewers.get(name.toLowerCase())?.size) socket.emit('mirror_start', {});
         // Log it in the terminal
         console.log(`${name}${account ? '' : ' (guest)'} joined ${game.name} [${game.id}]`);
       // Something unexpected went wrong
@@ -329,7 +438,37 @@ export function attachGameSockets(io: Server) {
       s.frequency = num(d.frequency, 0, 1000) ?? s.frequency;
       s.batteryCapacity = num(d.batteryCapacity, 0, 1e9) ?? s.batteryCapacity;
       // tripped must be exactly true or false
-      if (typeof d.tripped === 'boolean') s.tripped = d.tripped;
+      if (typeof d.tripped === 'boolean') {
+        // Was the grid up before this message? Then this is the moment it failed
+        const justTripped = d.tripped && !s.tripped;
+        // Was it down before and now it's up? Then the player pressed Restart
+        const justRestarted = !d.tripped && s.tripped;
+        s.tripped = d.tripped;
+        // A restarted grid starts clean, like its money and assets: attacks and security coverage are gone
+        if (justRestarted) {
+          const r = game.security.get(s.username.toLowerCase());
+          if (r) {
+            r.attacks = noAttacks();
+            r.coveredUntil = 0;
+            sendToPlayer(game, s.username, 'security', playerView(r));
+            game.securityDirty = true;
+          }
+        }
+        // The grid just failed
+        if (justTripped) {
+          // Leaderboards: this game is over. Saved only for signed-in players
+          // The browser sends its final score and time in this same update, and they were copied into s above,
+          // so s.score and s.timeSeconds are the final numbers
+          // We don't "await" it, the save happens in the background and the game carries on
+          if (member.account) {
+            void saveGameResult({ username: member.account, gameId: game.id, score: s.score, timeSeconds: s.timeSeconds });
+          }
+          // Every running contract this player is in ends now, for both sides, and their unsold offers
+          // are withdrawn. No money moves back, the seller keeps the payment
+          const ended = endContractsFor(game.market, s.username);
+          if (ended > 0) console.log(`${s.username}'s grid failed in ${game.name} [${game.id}], stopped ${ended} contract(s)`);
+        }
+      }
       // The automatic-control gains, if sent, as an object
       if (d.pid && typeof d.pid === 'object') {
         // Treat it as an object with fields to check
@@ -357,16 +496,7 @@ export function attachGameSockets(io: Server) {
     };
 
 
-    // Sends an event to a player by ame
-    const sendToPlayer = (game: GameRoom, name: string, event: string, data: unknown) => {
-      // Check every player in the game
-      for (const [sid, m] of game.members) {
-        // if the name matches find that connection and send the event
-        if (m.state.username === name) io.sockets.sockets.get(sid)?.emit(event, data);
-      }
-    };
-
-    // "Sell power" the browser sends powerKw, durationS, pricePerKwh and waits for a reply
+    // "Sell power" the browser sends powerKw, durationS, totalPrice and waits for a reply
     socket.on('market_offer', (payload: unknown, ack: unknown) => {
       // Use the reply function if there is one otherwise a do-nothing function so calling reply never crashes
       const reply = typeof ack === 'function' ? (ack as (r: unknown) => void) : () => {};
@@ -374,6 +504,8 @@ export function attachGameSockets(io: Server) {
       const ctx = me();
       // Not in a game then refuse
       if (!ctx) return reply({ ok: false, error: 'Join the game first.' });
+      // A failed grid has nothing to sell
+      if (ctx.member.state.tripped) return reply({ ok: false, error: 'Your grid has failed. Restart it to trade again.' });
       // market.ts checks the numbers and records the offer under this player's name
       const res = makeOffer(ctx.game.market, ctx.member.state.username, payload);
       // Reply success, or pass on market.ts's error message
@@ -388,6 +520,8 @@ export function attachGameSockets(io: Server) {
       const ctx = me();
       // if they arent in a game then refuse
       if (!ctx) return reply({ ok: false, error: 'Join the game first.' });
+      // A failed grid can't take power
+      if (ctx.member.state.tripped) return reply({ ok: false, error: 'Your grid has failed. Restart it to trade again.' });
       // read the offer id from the payload or undefined if the payload isn't an object
       const id = payload && typeof payload === 'object' ? (payload as Record<string, unknown>).id : undefined;
       // Find that offer in this game's market
@@ -419,6 +553,137 @@ export function attachGameSockets(io: Server) {
       cancelOffer(ctx.game.market, ctx.member.state.username, id);
     });
 
+    // ---- Security tab: players ----
+
+    // "Buy 15 min" in the Security tab. Waits for a reply
+    socket.on('security_buy', (_payload: unknown, ack: unknown) => {
+      // Same safe reply function as the market
+      const reply = typeof ack === 'function' ? (ack as (r: unknown) => void) : () => {};
+      // Who's asking and which game. Admins are never members, so they get "Join the game first."
+      const ctx = me();
+      if (!ctx) return reply({ ok: false, error: 'Join the game first.' });
+      const s = ctx.member.state;
+      // A failed grid has to restart first, which clears coverage anyway
+      if (s.tripped) return reply({ ok: false, error: 'Your grid has failed. Restart it first.' });
+      // The last money this player's browser reported
+      if (s.score < SECURITY_PRICE) {
+        return reply({ ok: false, error: `Security costs $${SECURITY_PRICE.toLocaleString('en-US')} for 15 minutes.` });
+      }
+      // Add 15 minutes (after any time already left)
+      const r = recordFor(ctx.game.security, s.username);
+      addCoverage(r);
+      // Take the money off the server's copy too, so a fast second click can't spend it again
+      // before the browser's next update arrives
+      s.score -= SECURITY_PRICE;
+      // Tell the browser to take the money, then send the new coverage
+      sendToPlayer(ctx.game, s.username, 'security_charge', { amount: SECURITY_PRICE });
+      sendToPlayer(ctx.game, s.username, 'security', playerView(r));
+      // The player list (score) and the admins' view both changed
+      ctx.game.dirty = true;
+      ctx.game.securityDirty = true;
+      reply({ ok: true });
+    });
+
+    // "Stop the attack" in the Security tab. Only works while covered
+    socket.on('security_stop', (_payload: unknown, ack: unknown) => {
+      const reply = typeof ack === 'function' ? (ack as (r: unknown) => void) : () => {};
+      const ctx = me();
+      if (!ctx) return reply({ ok: false, error: 'Join the game first.' });
+      const name = ctx.member.state.username;
+      const r = ctx.game.security.get(name.toLowerCase());
+      // No coverage, no button: the server checks again in case the browser was changed
+      if (!r || !isCovered(r)) return reply({ ok: false, error: 'Buy security first to see and stop attacks.' });
+      // Switch every attack off
+      if (!clearAttacks(r)) return reply({ ok: false, error: 'There is no attack to stop.' });
+      sendToPlayer(ctx.game, name, 'security', playerView(r));
+      ctx.game.securityDirty = true;
+      console.log(`[security] ${name} stopped the attack on their grid in ${ctx.game.name} [${ctx.game.id}]`);
+      reply({ ok: true });
+    });
+
+    // ---- Security console: admins ----
+
+    // The game this admin is watching, or null if this connection isn't an admin watching a game
+    const watchedGame = () => (watching && gameId ? getGame(gameId) ?? null : null);
+    // Finds a player in the game by exact name
+    const findMember = (game: GameRoom, name: unknown) =>
+      typeof name === 'string' ? [...game.members.values()].find((m) => m.state.username === name) : undefined;
+
+    // Switch one attack on, change it, or switch it off. payload = { target, kind, value }
+    socket.on('admin_attack', (payload: unknown, ack: unknown) => {
+      const reply = typeof ack === 'function' ? (ack as (r: unknown) => void) : () => {};
+      const game = watchedGame();
+      if (!game) return reply({ ok: false, error: 'Only an admin watching this game can do that.' });
+      const p = fields(payload);
+      const target = findMember(game, p.target);
+      if (!target) return reply({ ok: false, error: 'That player is no longer in the game.' });
+      // Switching something ON needs a running grid. Switching it off is always allowed
+      const turningOn = p.value === true || (typeof p.value === 'number' && p.value > 0);
+      if (turningOn && target.state.tripped) return reply({ ok: false, error: "That grid is down. Wait for them to restart." });
+      const name = target.state.username;
+      const r = recordFor(game.security, name);
+      // security.ts checks the kind and the value
+      const res = setAttack(r, p.kind, p.value);
+      if (!res.ok) return reply(res);
+      // The target's browser applies it straight away, the admins' view updates on the next tick
+      sendToPlayer(game, name, 'security', playerView(r));
+      game.securityDirty = true;
+      console.log(`[admin] ${socket.data.account} set ${String(p.kind)} = ${String(p.value)} on ${name} in ${game.name} [${game.id}]`);
+      reply({ ok: true });
+    });
+
+    // Remove every attack from one grid. payload = { target }
+    socket.on('admin_clear', (payload: unknown, ack: unknown) => {
+      const reply = typeof ack === 'function' ? (ack as (r: unknown) => void) : () => {};
+      const game = watchedGame();
+      if (!game) return reply({ ok: false, error: 'Only an admin watching this game can do that.' });
+      const target = findMember(game, fields(payload).target);
+      if (!target) return reply({ ok: false, error: 'That player is no longer in the game.' });
+      const name = target.state.username;
+      const r = game.security.get(name.toLowerCase());
+      if (r && clearAttacks(r)) {
+        sendToPlayer(game, name, 'security', playerView(r));
+        game.securityDirty = true;
+        console.log(`[admin] ${socket.data.account} removed the attacks on ${name} in ${game.name} [${game.id}]`);
+      }
+      reply({ ok: true });
+    });
+
+    // Start viewing one player's screen, switch to another, or stop. payload = { target: name | null }
+    socket.on('admin_view', (payload: unknown, ack: unknown) => {
+      const reply = typeof ack === 'function' ? (ack as (r: unknown) => void) : () => {};
+      const game = watchedGame();
+      if (!game) return reply({ ok: false, error: 'Only an admin watching this game can do that.' });
+      // An admin views one screen at a time, so whatever they were viewing stops first
+      stopViewing(game);
+      const p = fields(payload);
+      // null = just stop
+      if (p.target === null || p.target === undefined) return reply({ ok: true });
+      const target = findMember(game, p.target);
+      if (!target) return reply({ ok: false, error: 'That player is no longer in the game.' });
+      const name = target.state.username;
+      viewingKey = name.toLowerCase();
+      const set = game.viewers.get(viewingKey) ?? new Set<string>();
+      set.add(socket.id);
+      game.viewers.set(viewingKey, set);
+      // Ask their browser to (re)start streaming. Its next frame is a keyframe with the full chart
+      // history, which the new viewer needs even if another admin was already viewing
+      sendToPlayer(game, name, 'mirror_start', {});
+      console.log(`[admin] ${socket.data.account} is viewing ${name}'s screen in ${game.name} [${game.id}]`);
+      reply({ ok: true });
+    });
+
+    // A player's browser sends one frame of its screen. Passed on to the admins viewing that player,
+    // and dropped if nobody is. The admins' browsers check the contents (frontend mirror.ts)
+    socket.on('mirror_frame', (frame: unknown) => {
+      const ctx = me();
+      if (!ctx || !frame || typeof frame !== 'object') return;
+      const name = ctx.member.state.username;
+      const viewers = ctx.game.viewers.get(name.toLowerCase());
+      if (!viewers || viewers.size === 0) return;
+      io.to([...viewers]).emit('mirror_frame', { name, frame });
+    });
+
     // The browser asked to leave the game
     socket.on('leave_game', leave);
     // The connection closed Socket.IO should fire this automatically
@@ -444,6 +709,11 @@ export function attachGameSockets(io: Server) {
         // send the new market to everyone in that game
         io.to(game.id).emit('market', marketPayload(game));
       }
+      // Admins see scores, frequencies and trips too, so they need an update whenever either flag is set
+      const adminsNeedUpdate = game.dirty || game.securityDirty;
+      game.securityDirty = false;
+      // Only send to the admins' room when someone is in it
+      if (adminsNeedUpdate && game.admins.size > 0) io.to(adminRoom(game.id)).emit('admin_state', adminPayload(game));
       // Player list unchanged then skip to the next game
       if (!game.dirty) continue;
       // Reset the flag again

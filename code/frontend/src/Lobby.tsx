@@ -7,14 +7,19 @@
 //
 // Left card:  pick a name, create a game (public, or protected by a password)
 // Right card: live list of active games, with Join (asks for the password if needed)
+//
+// Admin accounts see "Watch" instead of "Join" on every game: no password and no player limit, and
+// they open the security console instead of a grid (the game server checks the admin role itself)
 // =============================================================================
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from './AuthContext';
 import { connectSocket } from './socket';
 import { createGame, type GameSummary } from './api';
 import { getGuestName, setGuestName, rememberGamePassword } from './playerSession';
 import './Lobby.css';
+// For the Leaderboards link in the header (.lbd-nav). Without this it only gets styled after the Leaderboards page has been opened once
+import './Pages/LeaderBoard.css';
 
 function LockIcon() {
   return (
@@ -26,7 +31,7 @@ function LockIcon() {
 }
 
 export default function Lobby() {
-  const { username: account, logout } = useAuth();
+  const { username: account, isAdmin, logout } = useAuth();
   const navigate = useNavigate();
 
   // name
@@ -95,6 +100,11 @@ export default function Lobby() {
   };
 
   const handleJoin = (game: GameSummary) => {
+    // Admins go straight in to watch: no name, no password
+    if (isAdmin) {
+      navigate(`/game/${game.id}`);
+      return;
+    }
     if (!requireName()) return;
     if (!game.isPublic) {
       // First click opens the password box; the next click (or Enter) joins
@@ -125,11 +135,14 @@ export default function Lobby() {
           <h1>Grid Game</h1>
         </div>
         <nav className="lb-auth">
+          {/* Link to the leaderboards page (styled in Pages/Leaderboards.css) */}
+          <Link className="lbd-nav" to="/Leaderboards">Leaderboards</Link>
           {account ? (
             <>
               <span className="lb-signed">
                 Signed in as <strong>{account}</strong>
               </span>
+              {isAdmin && <span className="lb-tag locked">Admin</span>}
               <button type="button" className="lb-btn" onClick={handleLogout}>
                 Log out
               </button>
@@ -244,7 +257,7 @@ export default function Lobby() {
                 const full = g.maxPlayers !== null && g.playerCount >= g.maxPlayers;
                 const shown = g.players.slice(0, 8);
                 const more = g.players.length - shown.length;
-                const askPassword = !g.isPublic && passwordFor === g.id;
+                const askPassword = !isAdmin && !g.isPublic && passwordFor === g.id;
                 return (
                   <li key={g.id} className="lb-game">
                     <div className="lb-game-info">
@@ -283,8 +296,8 @@ export default function Lobby() {
                           onChange={(e) => setJoinPassword(e.target.value)}
                         />
                       )}
-                      <button type="submit" className="lb-btn primary" disabled={full}>
-                        {full ? 'Full' : 'Join'}
+                      <button type="submit" className="lb-btn primary" disabled={full && !isAdmin}>
+                        {isAdmin ? 'Watch' : full ? 'Full' : 'Join'}
                       </button>
                     </form>
                   </li>

@@ -10,7 +10,7 @@
 // =============================================================================
 
 import { formatMoney, type ResourceState } from '../../types';
-import { formatTimeOfDay, inertiaOf } from '../../engine';
+import { SIM, formatTimeOfDay, inertiaOf } from '../../engine';
 import type { SimSnapshot } from '../../useGridSim';
 
 // The props: what you own, your income per second, and the latest simulation snapshot
@@ -28,7 +28,7 @@ export default function OverviewTab({ resources, incomePerSecond, sim }: Props) 
     { label: 'Hydro generators', value: resources.hydroUnits },
     { label: 'Customers', value: resources.customerUnits },
     { label: 'Battery capacity', value: kwh(resources.storageUnits) },
-    { label: 'Grid inertia', value: `${inertiaOf(resources).toLocaleString('en-US')} kW·s` },
+    { label: 'Grid inertia', value: `${inertiaOf(resources).toLocaleString('en-US', { maximumFractionDigits: 1 })} kg·m²` },
     { label: 'Income', value: `${formatMoney(incomePerSecond)}/s` },
   ];
 
@@ -73,13 +73,13 @@ export default function OverviewTab({ resources, incomePerSecond, sim }: Props) 
       value: kwh(sim.wastedKwh),
       // Orange only WHILE energy is actively being lost right now
       // undefined = no color the rest of the time
-      tone: sim.spilledKw > 0.5 ? 'warn' : undefined,
-      hint: 'Charging power that couldn’t fit because the battery was full',
+      tone: sim.burnKw > 0.5 ? 'warn' : undefined,
+      hint: 'Charging power burned because the battery was full',
     },
-    // Energy lost inside the battery itself, it's 95% efficient, so 5% is lost going in and 5% coming out
-    { label: 'Battery losses', value: kwh(sim.batteryLossKwh), hint: 'Charging/discharging is 95% efficient each way' },
-    // The game clock, 1 real second = 1.5 game minutes
-    { label: 'Time of day', value: formatTimeOfDay(sim.t), hint: 'Demand peaks around 5 PM and is lowest around 5 AM' },
+    // The game clock, 1 real second = 1 game minute, following the Idaho Falls Power data
+    { label: 'Time of day', value: formatTimeOfDay(sim.clockMinute), hint: 'Load, hydro and wind follow Idaho Falls Power data from spring 2013' },
+    // Wind speed from the same data
+    { label: 'Wind', value: `${sim.windMph.toFixed(1)} mph`, hint: `Turbines reach full output at ${SIM.WIND_RATED_MPH} mph` },
   ];
 
   // Draws the tab
